@@ -64,8 +64,19 @@ function promptText(entry) {
         const before = mockLog().length;
         const chatLen = await st(() => SillyTavern.getContext().chat.length);
         await page.fill('#send_textarea', text);
-        await page.press('#send_textarea', 'Enter');
-        await waitUntil(() => st(n => SillyTavern.getContext().chat.length > n, chatLen), `${label}: message sent`, 15000);
+        // SillyTavern ignores Enter while it is still busy (e.g. building the prompt preview after a chat opens),
+        // leaving the text in the box. Press again until the message is in the chat.
+        for (let attempt = 1; ; attempt++) {
+            await page.press('#send_textarea', 'Enter');
+            try {
+                await waitUntil(() => st(n => SillyTavern.getContext().chat.length > n, chatLen), `${label}: message sent`, 10000);
+                break;
+            } catch (err) {
+                const stillThere = await st(() => document.querySelector('#send_textarea').value.trim().length > 0);
+                if (attempt >= 4 || !stillThere) throw err;
+                console.log(`      (${label}: Enter was ignored, pressing again)`);
+            }
+        }
         await waitUntil(async () => mockLog().length >= before + expectedCalls && await idle(), `${label}: ${expectedCalls} model calls`);
         await sleep(1500); // let any trailing save finish
         await waitUntil(idle, `${label}: idle`);

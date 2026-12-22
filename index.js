@@ -154,6 +154,24 @@ async function callHelper(system, user, maxTokens) {
     return await c.generateRaw({ prompt: messages, responseLength: maxTokens, trimNames: false });
 }
 
+/** Ask the helper to read a reply; one retry if its answer isn't JSON. Returns the applyIngest result. */
+async function readReply(state, prompt, opts) {
+    const tokens = settings().ingestTokens;
+    let raw = await callHelper(prompt.system, prompt.user, tokens);
+    let res = A.applyIngest(state, raw, opts);
+    if (res.unreadable || !String(raw ?? '').trim()) {
+        console.warn('[Arbiter] helper answer was not JSON; retrying once', raw);
+        raw = await callHelper(prompt.system, `${prompt.user}\n(Reply with the JSON object only, no other text.)`, tokens);
+        res = A.applyIngest(state, raw, opts);
+        if (res.unreadable || !String(raw ?? '').trim()) {
+            console.warn('[Arbiter] helper answer still not JSON', raw);
+            note(`The helper model's answer could not be read (it should be JSON${String(raw ?? '').trim() ? `, it began: "${String(raw).trim().slice(0, 80)}…"` : ', it was empty'}). `
+                + 'New details from this reply were not learned. A helper connection profile with a plain instruction-following model usually fixes this.', 'warning');
+        }
+    }
+    return res;
+}
+
 async function parseMessage(state, text, lastNarration) {
     const s = settings();
     if (s.quickParse) {
@@ -349,9 +367,8 @@ async function afterReply(mesId, { allowRetry = true } = {}) {
             // Things the engine handed to the narrator this turn (an unsettled chest, a door): the reply's answer is kept.
             const decide = [...new Set(turn.record.results.flatMap(r => r.decides || []))];
             const p = A.buildIngestPrompt(state, { reply: m.mes, outcomeLines, decide });
-            const raw = await callHelper(p.system, p.user, s.ingestTokens);
             const openMove = turn.record.results.some(r => r.open === 'leave' || r.open === 'door');
-            const res = A.applyIngest(state, raw, { policy: s.ingestPolicy, openMove, delegated: decide });
+            const res = await readReply(state, p, { policy: s.ingestPolicy, openMove, delegated: decide, reply: m.mes });
             ai.ingest = { ops: res.ops, accepted: res.accepted, flagged: res.flagged };
             saveAi(m, ai);
             if (res.accepted.length) note(`Learned: ${res.accepted.join('; ')}`);
@@ -435,9 +452,8 @@ async function seedFromLastReply() {
     const state = rebuild();
     const p = A.buildIngestPrompt(state, { reply: c.chat[idx].mes });
     note('Reading the opening scene into the world…', 'info');
-    const raw = await callHelper(p.system, p.user, settings().ingestTokens);
     // The opening establishes the starting situation, so accept it as given (including what the player carries).
-    const res = A.applyIngest(state, raw, { policy: 'accept', openMove: false });
+    const res = await readReply(state, p, { policy: 'accept', openMove: false, reply: c.chat[idx].mes });
     const m = c.chat[idx];
     m.extra = m.extra || {};
     (m.extra.arbiter_manual ||= []).push(res.ops);

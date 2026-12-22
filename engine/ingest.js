@@ -7,7 +7,7 @@ import { clone, extractJson, normalizeName, tokens } from './util.js';
 import { diffState } from './diff.js';
 import {
     addBelief, article, holderOf, makeItem, makePerson, makePlace, nameOf, placeOf, resolveRef, peopleAt, visibleItemsAt, inventory,
-    CONTAINER_WORDS, makeDoor, makeUndecidedContainer, doorsAt,
+    CONTAINER_WORDS, makeDoor, makeUndecidedContainer, doorsAt, meetPartner,
 } from './world.js';
 
 export const INGEST_SYSTEM_PROMPT = `You extract NEW concrete facts from a roleplay narration for a game engine. Compare the narration with the KNOWN WORLD list and report only what is new.
@@ -115,8 +115,9 @@ function addNote(entity, detail) {
  *   applied, only reported. delegated: things the engine asked the narrator to settle this turn; what the reply says is accepted.
  * @returns {{ops: object[], accepted: string[], flagged: string[], state: object}}
  */
-export function applyIngest(state, extracted, { policy = 'flag', openMove = false, delegated = [] } = {}) {
-    const data = extractJson(extracted) || {};
+export function applyIngest(state, extracted, { policy = 'flag', openMove = false, delegated = [], reply = '' } = {}) {
+    const json = extractJson(extracted);
+    const data = json || {};
     const s = clone(state);
     const accepted = [];
     const flagged = [];
@@ -307,7 +308,11 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
         if (c && c.open && c.contentsDecided === false) c.contentsDecided = true;
     }
 
-    return { ops: diffState(state, s), accepted, flagged, state: s };
+    // Whatever the helper managed: the chat's own character, named in the reply, is in the scene.
+    const partner = meetPartner(s, reply);
+    if (partner) accepted.push(`${s.entities[partner].name} is here`);
+
+    return { ops: diffState(state, s), accepted, flagged, state: s, unreadable: !json && !!String(extracted ?? '').trim() };
 }
 
 const NOTHING = /^(nothing|none|empty|n\/a|-)$/i;

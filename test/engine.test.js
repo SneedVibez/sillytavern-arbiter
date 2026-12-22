@@ -715,3 +715,32 @@ test('a greeting to an empty room goes to the parser, which knows who the chat p
     assert.equal(quickParse(herRoom(), '"Hi!"'), null);
     assert.equal(quickParse(fresh(), '"Hello there!"').actions[0].intent, 'chat', 'with people present it is still read locally');
 });
+
+// Reported: a card for Mei (third-person opening, she leads Shun into a shop). The helper's reading of the
+// opening produced nothing usable, so the world held only Shun, and his reply to her went to "no one".
+const MEI_OPENING = 'Mei practically bounces with each step as she leads Shun into the cramped anime and gaming store, her usual sleepy demeanor completely transformed. "Oh! Oh! You have to see this!" She tugs excitedly at Shun\'s sleeve.';
+const meiWorld = () => createState({
+    growth: 'open', player: 'player',
+    places: { start: { name: 'opening scene', origin: 'grown', unnamed: true } },
+    people: { player: { name: '{{user}}', at: 'start' } },
+}, { playerName: 'Shun', characterName: 'Mei' });
+
+test('Mei report: an unreadable helper answer still leaves the chat\'s character in the scene, and says it was unreadable', () => {
+    const res = applyIngest(meiWorld(), '*Mei grins* Sure! Here is the store...', { policy: 'accept', reply: MEI_OPENING });
+    assert.equal(res.unreadable, true);
+    const mei = resolveRef(res.state, 'Mei', { kinds: ['person'] });
+    assert.ok(mei);
+    assert.equal(placeOf(res.state, mei), 'start');
+    // Narrator cards are not turned into people.
+    const narr = createState({ growth: 'open', player: 'player', places: { start: { name: 'x', origin: 'grown' } }, people: { player: { name: 'Wren', at: 'start' } } },
+        { characterName: 'The Undercroft' });
+    assert.equal(Object.values(applyIngest(narr, '{}', { reply: 'Water drips in The Undercroft.' }).state.entities).filter(e => e.kind === 'person').length, 1);
+});
+
+test('Mei report: speaking to "no one" right after her opening reaches her', () => {
+    const s = meiWorld();
+    const parsed = normalizeParsed(s, '{"actions":[{"type":"say","speech":"I always preferred the mass produced evas","intent":"chat"}]}');
+    const t = resolveTurn(s, parsed, { seed: 's', rng: scriptedRng([]), narration: MEI_OPENING });
+    assert.match(t.record.results[0].label, /^Talk to Mei/);
+    assert.doesNotMatch(buildReport(t.state, t.record), /no one is there/);
+});

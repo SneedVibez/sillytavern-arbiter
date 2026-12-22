@@ -7,7 +7,7 @@ import { capitalize, clamp, listJoin, midSentence, tokens } from './util.js';
 import {
     addBelief, article, beliefAbout, closedContainersAround, findPath, holderOf, holds, isOpenGround, makeItem,
     makePerson, makePlace, nameOf, peopleAt, placeOf, resolveRef, theName, hiddenItemsAt,
-    CONTAINER_WORDS, makeUndecidedContainer,
+    CONTAINER_WORDS, makeUndecidedContainer, meetPartner,
 } from './world.js';
 
 // "I leave", "I head out": no destination named, so the narrator chooses where the scene goes.
@@ -748,6 +748,11 @@ function doSay(ctx, act) {
         listeners = [t.id];
     } else {
         listeners = peopleAt(state, here).filter(id => id !== actor.id);
+        if (!listeners.length && isOpenGround(state, here)) {
+            // Nobody known is here, but the last reply has the chat's character in the scene: they are the listener.
+            const partner = meetPartner(state, ctx.narration);
+            if (partner) { listeners = [partner]; r.created = partner; }
+        }
     }
     const names = listJoin(listeners.map(id => nameOf(state, id)));
     const speech = act.speech ? `: "${String(act.speech).slice(0, 200)}"` : '';

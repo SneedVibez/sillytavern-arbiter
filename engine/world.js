@@ -445,6 +445,24 @@ export function makeDoor(state, { name, between }) {
     return id;
 }
 
+/**
+ * The chat's character (the SillyTavern card), as a person, when the text shows them in the story.
+ * A rule, not a model call: in an open world, if the card's name is a personal name ("Mei", not "The Road
+ * North") that is not in the world yet and the text names it, they are added where the player is.
+ * Returns their id, or null.
+ */
+export function meetPartner(state, text) {
+    const name = String(state.character || '').trim();
+    if (state.growth === 'closed' || !name || name === state.entities[state.player]?.name) return null;
+    if (/^(the|a|an)\s/i.test(name) || !/^[A-Z]/.test(name)) return null; // narrator cards are usually "The ..."
+    if (resolveRef(state, name, { kinds: ['person'], minScore: 0.75 })) return null;
+    const first = name.split(/\s+/)[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!new RegExp(`(^|[^A-Za-z])${first}([^A-Za-z]|$)`).test(String(text || ''))) return null;
+    const here = placeOf(state, state.player);
+    if (!here) return null;
+    return makePerson(state, { name, parent: here, origin: 'narrator' });
+}
+
 /** Add a person that was not in the scenario (introduced by the narrator). Ordinary stats. */
 export function makePerson(state, { name, parent = null, desc = '', origin = 'narrator' }) {
     const id = freshId(state, name);
