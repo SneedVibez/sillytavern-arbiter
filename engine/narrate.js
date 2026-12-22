@@ -204,8 +204,9 @@ export function buildChecks(state, record, { agency = true, secrets = true, maxS
     for (const a of record.arrivals || []) list.push(...(a.checks || []));
     for (const r of record.results || []) list.push(...(r.checks || []));
     for (const re of record.reactions || []) list.push(...(re.checks || []));
-    if (agency) {
-        list.push({ q: `Does the reply invent new dialogue, decisions or actions for ${P} that ${P}'s player did not write?`, expect: 'no', hard: true, tag: 'agency' });
+    // agency: 'regenerate' (or true) breaks the reply, 'warn' only reports it, 'off' (or false) does not ask.
+    if (agency && agency !== 'off') {
+        list.push({ q: `Does the reply invent new dialogue, decisions or actions for ${P} that ${P}'s player did not write?`, expect: 'no', hard: agency !== 'warn', tag: 'agency' });
     }
     if (secrets) {
         let count = 0;

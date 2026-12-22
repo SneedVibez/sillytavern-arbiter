@@ -82,3 +82,41 @@
     font-size: 0.85em;
     text-align: left;
 }
+
+.arbiter-state .arbiter-facts {
+    margin-top: 6px;
+}
+
+.arbiter-state .arbiter-facts summary {
+    cursor: pointer;
+    font-weight: bold;
+}
+
+.arbiter-state .arbiter-fact {
+    display: flex;
+    align-items: flex-start;
+    gap: 4px;
+    margin: 3px 0;
+}
+
+.arbiter-state .arbiter-fact .arbiter-fact-text {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.arbiter-state .arbiter-fact .menu_button {
+    flex: 0 0 auto;
+    width: auto;
+    margin: 0;
+    padding: 1px 8px;
+    font-size: 0.9em;
+}
+
+.arbiter-state .arbiter-fact-false .arbiter-fact-text,
+.arbiter-state .arbiter-fact-deleted .arbiter-fact-text {
+    opacity: 0.6;
+}
+
+.arbiter-state .arbiter-fact-deleted .arbiter-fact-text {
+    text-decoration: line-through;
+}

@@ -198,7 +198,7 @@ export function normalizeParsed(state, raw, { userText = '' } = {}) {
                 n.request = text(a.request) || null;
                 n.claims = (Array.isArray(a.claims) ? a.claims : []).map(c => (typeof c === 'string' ? { text: c } : c))
                     .filter(c => c && text(c.text))
-                    .map(c => ({ text: text(c.text), fact: state.facts[text(c.fact)] ? text(c.fact) : null, negated: c.negated === true }));
+                    .map(c => ({ text: text(c.text), fact: Object.hasOwn(state.facts, text(c.fact)) ? text(c.fact) : null, negated: c.negated === true }));
                 break;
             }
             case 'search':

@@ -4,7 +4,7 @@ import scenario from '../scenarios/keep-gate.js';
 import {
     createState, resolveTurn, normalizeParsed, buildReport, buildChecks, parseCheckAnswers, evaluateChecks,
     applyIngest, replay, applyOps, scriptedRng, placeOf, holderOf, resolveRef, buildParsePrompt, extractJson,
-    evalCondition, inventory, factText, holds,
+    evalCondition, inventory, factText, holds, clone,
 } from '../engine/index.js';
 
 const fresh = () => createState(scenario, { playerName: 'Wren' });
@@ -743,4 +743,133 @@ test('Mei report: speaking to "no one" right after her opening reaches her', () 
     const t = resolveTurn(s, parsed, { seed: 's', rng: scriptedRng([]), narration: MEI_OPENING });
     assert.match(t.record.results[0].label, /^Talk to Mei/);
     assert.doesNotMatch(buildReport(t.state, t.record), /no one is there/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Audit fixes
+
+test('audit: stored changes cannot reach JavaScript built-ins, and a model answering "constructor" matches nothing', () => {
+    const s = fresh();
+    applyOps(s, [{ p: ['__proto__', 'polluted'], v: 'yes' }, { p: ['entities', 'constructor', 'prototype', 'x'], v: 1 }]);
+    assert.equal(({}).polluted, undefined);
+    assert.equal(resolveRef(s, 'constructor'), null);
+    assert.equal(resolveRef(s, 'toString'), null);
+    const res = applyIngest(s, { details: [{ about: 'constructor', detail: 'has a scar' }] });
+    assert.deepEqual(res.accepted, []);
+    assert.equal(Object.notes, undefined);
+});
+
+test('audit: deleting the message that created something does not leave a broken leftover', () => {
+    const base = dungeon();
+    const made = applyIngest(base, { new_items: [{ name: 'old chest', where: 'here', container: true }] });
+    const later = applyIngest(made.state, { notable: [{ what: 'old chest', locked: true, contents: ['coin'] }] });
+    const rebuilt = replay(base, [later.ops]); // the first reply was deleted, the second kept
+    assert.equal(rebuilt.entities.old_chest, undefined);
+    assert.doesNotThrow(() => { resolveRef(rebuilt, 'chest'); buildReport(rebuilt, { results: [], reactions: [], storylets: [] }); });
+    // The coin's own creation is a whole-value change, so it survives; with its chest gone it is simply nowhere.
+    assert.doesNotThrow(() => turn(rebuilt, [{ type: 'search' }]));
+});
+
+test('audit: a scenario without a usable player is refused when it is loaded', () => {
+    assert.throws(() => createState({ places: { a: { name: 'A' } }, people: {} }), /player/);
+    assert.throws(() => createState({ places: { a: { name: 'A' } }, people: { player: { name: 'W', at: 'nowhere' } } }), /starting place/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// The fair policy: the narrator may make things happen, unless they contradict something settled.
+
+const meiStore = () => applyIngest(meiWorld(), {
+    scene: { place: 'the anime store' }, new_people: [{ name: 'Mei', where: 'here' }],
+    new_places: [{ name: 'the cafe next door', connected_to: 'here' }],
+    new_items: [{ name: 'Unit-01 figure', where: 'here' }, { name: 'display case', where: 'here', container: true }],
+    notable: [{ what: 'display case', locked: true, contents: ['signed art book'] }],
+}, { policy: 'accept' }).state;
+const fairly = (s, data, opts = {}) => applyIngest(s, data, { policy: 'fair', ...opts });
+
+test('fair: the narrator can lead the scene somewhere, hand things over and hurt people', () => {
+    const s = meiStore();
+    const cafe = Object.values(s.entities).find(e => e.name === 'cafe next door').id;
+    const mei = resolveRef(s, 'Mei', { kinds: ['person'] });
+    const moved = fairly(s, { scene: { place: 'the cafe next door' } }, { reply: 'Mei drags Shun next door to the cafe.' });
+    assert.deepEqual(moved.flagged, []);
+    assert.equal(placeOf(moved.state, 'player'), cafe);
+    assert.equal(placeOf(moved.state, mei), cafe, 'she is named in the reply, so she came too');
+    const gift = fairly(s, { changes: [{ kind: 'gained', who: 'player', what: 'Unit-01 figure', text: 'Mei hands Shun the figure' }], new_items: [{ name: 'keychain', held_by: 'player' }] });
+    assert.deepEqual(gift.flagged, []);
+    assert.ok(holds(gift.state, 'player', resolveRef(gift.state, 'Unit-01 figure')));
+    assert.ok(inventory(gift.state, 'player').some(id => gift.state.entities[id].name === 'keychain'));
+    const hurt = fairly(s, { changes: [{ kind: 'injured', who: mei, text: 'Mei twists her ankle' }] });
+    assert.deepEqual(hurt.flagged, []);
+    assert.ok(hurt.state.entities[mei].notes.includes('Mei twists her ankle'));
+    const off = fairly(s, { changes: [{ kind: 'moved', who: mei, to: cafe, text: 'Mei heads to the cafe' }] });
+    assert.equal(placeOf(off.state, mei), cafe);
+    // A slightly different name for where we already are is not a new place.
+    const same = fairly(s, { scene: { place: 'the anime and gaming store' } });
+    assert.equal(placeOf(same.state, 'player'), placeOf(s, 'player'));
+    assert.equal(Object.values(same.state.entities).filter(e => e.kind === 'place').length, Object.values(s.entities).filter(e => e.kind === 'place').length);
+    // Somewhere entirely new: the place is added and the scene moves there.
+    const park = fairly(s, { scene: { place: 'Ueno Park' } }, { reply: 'Later, Mei and Shun wander through Ueno Park.' });
+    assert.equal(park.state.entities[placeOf(park.state, 'player')].name, 'Ueno Park');
+    assert.equal(placeOf(park.state, mei), placeOf(park.state, 'player'));
+});
+
+test('fair: what is settled still holds (locked things, closed boxes) and an authored scenario stays strict', () => {
+    const s = meiStore();
+    const box = resolveRef(s, 'display case');
+    const book = Object.values(s.entities).find(e => e.name === 'signed art book').id;
+    const r = fairly(s, { changes: [
+        { kind: 'opened', who: 'player', what: box, text: 'The case swings open' },
+        { kind: 'gained', who: 'player', what: book, text: 'Shun takes the art book' },
+    ] });
+    assert.equal(r.flagged.length, 2);
+    assert.equal(r.state.entities[box].container.open, false);
+    // The keep gate: authored place, authored guard, authored items. Nothing changes without the rules.
+    const keep = fresh();
+    const k = fairly(keep, {
+        scene: { place: 'Keep Hall' },
+        new_items: [{ name: 'gold ring', held_by: 'player' }],
+        changes: [{ kind: 'moved', who: 'guard', to: 'road', text: 'The guard wanders off' }, { kind: 'opened', who: 'player', what: 'keep_gate', text: 'The gate opens' }],
+    });
+    assert.equal(placeOf(k.state, 'player'), 'gatehouse');
+    assert.equal(placeOf(k.state, 'guard'), 'gatehouse');
+    assert.equal(k.flagged.length, 4);
+});
+
+test('speaking to someone the engine lost track of, whom the last reply has in the scene, finds them here', () => {
+    let s = meiStore();
+    const mei = resolveRef(s, 'Mei', { kinds: ['person'] });
+    const cafe = Object.values(s.entities).find(e => e.name === 'cafe next door').id;
+    s.entities.player.parent = cafe; // the engine moved Shun; nobody told it Mei came
+    const t = resolveTurn(s, { actions: [{ actor: 'player', type: 'say', target: mei, speech: 'What are you having?', intent: 'ask' }] },
+        { seed: 's', narration: 'Mei slides into the booth across from Shun and grabs a menu.' });
+    assert.notEqual(t.record.results[0].status, 'impossible');
+    assert.equal(placeOf(t.state, mei), cafe);
+    const absent = resolveTurn(s, { actions: [{ actor: 'player', type: 'say', target: mei, speech: 'Hello?', intent: 'chat' }] },
+        { seed: 's', narration: 'The cafe is empty apart from a bored waiter.' });
+    assert.equal(absent.record.results[0].status, 'impossible', 'not mentioned: still not here');
+});
+
+import { applyFactEdits, knowersOf } from '../engine/index.js';
+
+test('facts can be corrected by hand: a deleted fact is forgotten and does not come back; a flipped one corrects eyewitnesses', () => {
+    let s = meiStore();
+    s = applyIngest(s, { facts: [{ text: 'The store closes at nine' }, { text: 'Mei owes the owner money', secret: true, known_by: ['mei'] }] }).state;
+    const [closes, owes] = Object.values(s.facts);
+    assert.deepEqual(knowersOf(s, closes.id).map(k => k.name).sort(), ['Mei', 'Shun']);
+    assert.deepEqual(knowersOf(s, owes.id).map(k => k.name), ['Mei']);
+    // Delete: gone from the list, from everyone's head, from the parser's prompt; and not learned again.
+    const del = applyFactEdits(clone(s), { [closes.id]: { deleted: true } });
+    assert.equal(del.facts[closes.id], undefined);
+    assert.equal(knowersOf(del, closes.id).length, 0);
+    assert.doesNotMatch(buildParsePrompt(del, { userText: 'hi' }).user, /closes at nine/);
+    const again = applyIngest(del, { facts: [{ text: 'The store closes at nine' }] });
+    assert.deepEqual(again.accepted, []);
+    assert.deepEqual(again.ops, []);
+    // Flip: the fact is now false, and those who saw it know so.
+    const flip = applyFactEdits(clone(s), { [closes.id]: { truth: false } });
+    assert.equal(flip.facts[closes.id].truth, false);
+    assert.ok(knowersOf(flip, closes.id).every(k => k.val === false));
+    assert.match(flip.entities.player.beliefs.find(b => b.fact === closes.id).text, /^It is not true that/);
+    // Unknown ids and odd keys are ignored.
+    assert.doesNotThrow(() => applyFactEdits(clone(s), { nope: { deleted: true }, constructor: { deleted: true }, __proto__: { truth: false } }));
 });

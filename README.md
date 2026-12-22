@@ -30,10 +30,12 @@ It is a working prototype, not a finished product. It works two ways:
      ▼ the narrator model writes the reply
  4. CHECK    the helper answers yes/no questions about the reply
      │       "Does the Gate Guard refuse the forged letter or hand it back?" → if a hard rule is
-     │       broken: regenerate once, with the broken rule spelled out
- 5. LEARN    the helper lists new concrete details from the reply. Harmless ones (a scar, scenery) are
-             kept so they stay consistent; ones that change the stakes (you "find" a gold ring,
-             a door "unlocks") are flagged and corrected in the next report
+     │       broken: regenerate once, with the broken rule spelled out. A turn of plain talk with
+     │       nothing at stake skips this call
+ 5. LEARN    the helper lists what the reply added or changed. Details (a scar, scenery) are kept so
+             they stay consistent. Things the narrator made happen (it led you to the café, someone
+             handed you something) are accepted, unless they contradict something settled: a locked
+             chest that "opens" is not accepted and is corrected in the next report
 ```
 
 There is no separate save file. The world state is rebuilt from the scenario and the changes stored on the
@@ -114,7 +116,13 @@ can't use something you don't carry, conjure something that exists elsewhere, ta
 isn't there, or get through a lock without the key. Places you wrote yourself stay as you wrote them: no
 invented people or things in them unless the narrator introduces them.
 
-The panel shows the map as it grows (🗺) and how many facts the world holds.
+**What the narrator may do on its own.** In places that grew during play, the narrator can move the scene
+(people named in the reply come along), have people come and go, hand things over, and hurt people. What is
+already settled still holds: a locked door or box does not open by narration, and nobody walks past a guard.
+Places, people and items from a written scenario stay strict: they only change through the rules. The
+setting "When a reply makes something happen on its own" switches this to fully strict or fully permissive.
+
+The panel shows the map as it grows (🗺) and the list of facts the world holds.
 
 ## Try the demo
 
@@ -144,6 +152,10 @@ reply adds one narrator call and one more check.
   (🎲 `deception 9+5=14 vs the Gate Guard insight 9+2=11`).
 - NPC reactions, with the options each NPC weighed (`considered: call_help 0.79, confront 0.50, …`).
 - The reply check (`5/5 checks passed (attempt 2)`), what was learned, and what was not accepted.
+- **Facts**: every fact the engine holds, and who knows it. The **true/false** button flips a fact (people
+  who saw it for themselves are corrected; what someone was told stays as told). **✕** deletes it: everyone
+  forgets it, and it is not learned again. Deleted facts are listed underneath with **restore**. These
+  corrections are kept with the chat, so swiping or deleting messages does not undo them.
 - **Injected report** shows exactly what the narrator was told. **Turn data** shows the parsed actions and the full record.
 
 Slash commands:
@@ -161,12 +173,12 @@ In the browser console, `Arbiter.world()` returns the full state.
 
 | Setting | Default | Notes |
 |---|---|---|
-| Check replies; regenerate when they break the rules | on | Hard rules (action outcomes, arrivals, secrets, speaking for your character) trigger a regeneration. Minor ones only show as warnings |
+| Check replies; regenerate when they break the rules | on | Hard rules (action outcomes, arrivals, secrets) trigger a regeneration. Minor ones only show as warnings. No call is made on a turn with no hard rule to check |
 | Automatic regenerations per turn | 1 | 0 keeps every reply and only reports problems |
-| Count writing the user's character as a rule break | on | Catches the model acting or speaking for you |
+| When a reply writes words or actions for your character | Show a warning | Or regenerate the reply, or ignore it. Many character cards narrate small actions for you, so regenerating can trigger often |
 | Learn new details from replies | on | Also decides what notable new things are (see Open world) |
 | Read simple messages locally | on | "I go to the inn", "I search the room", "I leave", a plain greeting, OOC: no parser call. Anything else still goes to the helper |
-| When a reply changes the stakes | Don't accept | Or accept it into the world |
+| When a reply makes something happen on its own | Accept it, unless it contradicts something settled | Or strict (never accept; correct it next turn), or accept everything. See Open world |
 | Character mode | off | For a card that plays one of the scenario's characters: leaves out of the prompt the messages that character did not witness |
 
 ## Writing a scenario
@@ -238,7 +250,14 @@ Effects: `{"quality": ["tension", "+", 15]}`, `{"move": ["steward", "gatehouse"]
 - **Storylets and pacing.** Content fires on world conditions instead of keywords. A tension and quiet counter
   lets scenes breathe or push.
 
+**Start open world** and **Load demo** start from nothing: if the chat already has an Arbiter world, they ask
+first, then erase what Arbiter recorded on the messages (the messages themselves are not touched).
+
 ## Limits of this prototype
+
+- Long chats: every known fact, person and place is sent to the helper each turn, so its prompts grow with
+  the story. Deleting facts you no longer need (panel → Facts) keeps them down.
+- Facts are not replaced automatically: if the bridge was out and is now mended, flip or delete the old fact.
 
 - The open world depends on the helper model reading replies well. A missed detail is simply not tracked;
   a wrong one can be fixed with `/arbiter-move` or by deleting the message. Place names that differ only
@@ -267,6 +286,13 @@ npm test
 ```
 
 `index.js` is the SillyTavern glue; `engine/index.js` lists the engine's public API.
+
+`dev/glue-test/run.cjs` runs the glue in headless Chromium against a stand-in for SillyTavern's context
+(needs Playwright, and a SillyTavern checkout for its copy of jQuery):
+
+```
+ST_DIR=/path/to/SillyTavern node dev/glue-test/run.cjs
+```
 
 ### Live test in SillyTavern
 

@@ -28,16 +28,26 @@ export function diffState(before, after, path = [], ops = []) {
     return ops;
 }
 
-/** Apply operations in place. Tolerant of missing intermediate objects. Returns the state. */
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * Apply operations in place. Returns the state.
+ * Ops come from chat files, which can be edited or imported, so paths are not trusted: keys that reach
+ * JavaScript's built-in objects are refused. An op whose parent no longer exists is skipped: that happens
+ * when the message that created something was deleted but a later message still changes it, and a
+ * half-made leftover would be worse than nothing.
+ */
 export function applyOps(state, ops) {
-    for (const op of ops || []) {
+    for (const op of Array.isArray(ops) ? ops : []) {
         if (!op || !Array.isArray(op.p) || op.p.length === 0) continue;
+        if (op.p.some(k => UNSAFE_KEYS.has(String(k)))) continue;
         let target = state;
-        for (let i = 0; i < op.p.length - 1; i++) {
+        for (let i = 0; i < op.p.length - 1 && target; i++) {
             const key = op.p[i];
-            if (target[key] === null || typeof target[key] !== 'object') target[key] = {};
-            target = target[key];
+            const next = Object.hasOwn(target, key) ? target[key] : null;
+            target = next !== null && typeof next === 'object' ? next : null;
         }
+        if (!target) continue;
         const last = op.p[op.p.length - 1];
         if (op.d) {
             if (Array.isArray(target)) target.splice(Number(last), 1);

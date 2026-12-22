@@ -440,6 +440,12 @@ function personHere(ctx, r, act, here) {
     const { state } = ctx;
     meetUnknown(ctx, r, act, here);
     const target = state.entities[act.target];
+    // The engine thinks they are elsewhere, but the last reply has them in the scene: the story wins, for people
+    // who came into being during play (an author's guard stays at their post).
+    if (target?.kind === 'person' && target.origin && placeOf(state, target.id) !== here && isOpenGround(state, here)
+        && mentionedRecently(ctx, String(target.name).replace(/^(the|a|an)\s+/i, '').split(/\s+/)[0])) {
+        target.parent = here;
+    }
     if (!target || target.kind !== 'person' || placeOf(state, target.id) !== here) {
         impossible(r, `${target ? target.name : (act.targetText || 'That person')} is not here.`);
         return null;

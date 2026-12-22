@@ -7,7 +7,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "Arbiter prototype",
-    "version": "0.3.2",
+    "version": "0.4.0",
     "homePage": "https://github.com/SneedVibez/sillytavern-arbiter",
     "auto_update": false
 }

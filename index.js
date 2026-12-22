@@ -22,9 +22,9 @@ const DEFAULTS = Object.freeze({
     helperProfile: '',
     checkReplies: true,
     maxRetries: 1,
-    agencyCheck: true,
+    agencyMode: 'warn',
     ingest: true,
-    ingestPolicy: 'flag',
+    ingestPolicy: 'fair',
     hideUnwitnessed: false,
     toasts: true,
     depth: 0,
@@ -51,6 +51,14 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function settings() {
     const c = ctx();
     const s = (c.extensionSettings[MODULE] ||= {});
+    if ((s.settingsVersion || 1) < 2) {
+        // 0.4: the open-world defaults changed. Settings saved by an earlier version held the old defaults
+        // (nobody could have chosen otherwise on purpose yet), so move them over once.
+        if (s.ingestPolicy === 'flag') s.ingestPolicy = 'fair';
+        if (s.agencyCheck !== undefined) s.agencyMode = s.agencyCheck ? 'warn' : 'off';
+        delete s.agencyCheck;
+        s.settingsVersion = 2;
+    }
     for (const [k, v] of Object.entries(DEFAULTS)) if (s[k] === undefined) s[k] = v;
     return s;
 }
@@ -124,6 +132,9 @@ function rebuild(upto = Infinity) {
         }
         for (const ops of m.extra?.arbiter_manual || []) A.applyOps(state, ops);
     }
+    // Facts the user corrected by hand in the panel. Kept with the chat, not on a message, so they hold
+    // however messages are swiped or deleted.
+    A.applyFactEdits(state, chatMeta()?.factEdits);
     return state;
 }
 
@@ -255,10 +266,22 @@ function hideUnwitnessed(coreChat, state) {
     if (drop.length) note(`Left out ${drop.length} message(s) ${c.name2} did not witness.`);
 }
 
+/** The previous reply is still being read into the world: wait, so this turn is not resolved against a stale one. */
+async function waitForReading(timeoutMs = 60000) {
+    const prefix = `${ctx().getCurrentChatId()}|`;
+    const reading = () => [...runtime.busy].some(k => k.startsWith(prefix));
+    if (!reading()) return;
+    note('Waiting for the last reply to be read into the world…');
+    const start = Date.now();
+    while (reading() && Date.now() - start < timeoutMs) await sleep(150);
+    if (reading()) note('Still reading the last reply; resolving this turn without it.', 'warning');
+}
+
 async function prepareTurn(coreChat, type) {
     const c = ctx();
     const s = settings();
     const chat = c.chat;
+    await waitForReading();
     const ui = lastUserIndex(chat.length);
     if (ui < 0) return;
     const replyExists = chat.slice(ui + 1).some(m => !m.is_user && !m.is_system);
@@ -304,7 +327,7 @@ function saveAi(message, ai) {
 
 async function afterReply(mesId, { allowRetry = true } = {}) {
     const s = settings();
-    if (!s.enabled || !chatMeta()?.scenario) return;
+    if (!s.enabled || !chatMeta()?.scenario || chatMeta().enabled === false) return;
     await waitForIdle();
     const c = ctx();
     const chatId = c.getCurrentChatId();
@@ -320,12 +343,17 @@ async function afterReply(mesId, { allowRetry = true } = {}) {
     runtime.busy.add(jobKey);
     renderPanel();
     try {
-        const state = rebuild(ui);
+        // The world as it stands just before this reply (an earlier reply to the same message has been read in).
+        const state = rebuild(mesId - 1);
         const ai = { ...(m.extra?.arbiter_ai?.h === h ? m.extra.arbiter_ai : {}), h };
+        // Only the first reply to a player message answers for that turn's outcome. A further AI message
+        // is just more story: read it for new details, check nothing.
+        const firstReply = !c.chat.slice(ui + 1, mesId).some(x => !x.is_user && !x.is_system);
 
-        if (s.checkReplies && !ai.check) {
-            const checks = A.buildChecks(state, turn.record, { agency: s.agencyCheck });
-            if (checks.length) {
+        if (s.checkReplies && !ai.check && firstReply) {
+            const checks = A.buildChecks(state, turn.record, { agency: s.agencyMode });
+            // Nothing at stake this turn (plain talk): no call. Warn-only questions ride along when there is one.
+            if (checks.some(x => x.hard)) {
                 const p = A.buildCheckPrompt(state, turn.record, { reply: m.mes, playerText: c.chat[ui].mes, checks });
                 const raw = await callHelper(p.system, p.user, s.checkTokens);
                 const answers = A.parseCheckAnswers(raw, checks.length);
@@ -363,11 +391,11 @@ async function afterReply(mesId, { allowRetry = true } = {}) {
         runtime.pendingFix = null;
 
         if (s.ingest && !ai.ingest) {
-            const outcomeLines = [...turn.record.results.flatMap(r => r.outcome), ...turn.record.reactions.map(r => r.text)];
+            const outcomeLines = firstReply ? [...turn.record.results.flatMap(r => r.outcome), ...turn.record.reactions.map(r => r.text)] : [];
             // Things the engine handed to the narrator this turn (an unsettled chest, a door): the reply's answer is kept.
-            const decide = [...new Set(turn.record.results.flatMap(r => r.decides || []))];
+            const decide = firstReply ? [...new Set(turn.record.results.flatMap(r => r.decides || []))] : [];
             const p = A.buildIngestPrompt(state, { reply: m.mes, outcomeLines, decide });
-            const openMove = turn.record.results.some(r => r.open === 'leave' || r.open === 'door');
+            const openMove = firstReply && turn.record.results.some(r => r.open === 'leave' || r.open === 'door');
             const res = await readReply(state, p, { policy: s.ingestPolicy, openMove, delegated: decide, reply: m.mes });
             ai.ingest = { ops: res.ops, accepted: res.accepted, flagged: res.flagged };
             saveAi(m, ai);
@@ -404,7 +432,18 @@ function onMessageSwiped(mesId) {
 // ---------------------------------------------------------------------------------------------
 // Scenario management and manual corrections
 
-async function loadScenario(scenario, { confirm = true } = {}) {
+/** Remove everything Arbiter stored on the messages (every swipe too), so a new world starts from nothing. */
+function clearRecorded() {
+    const strip = extra => { if (extra) for (const k of ['arbiter', 'arbiter_ai', 'arbiter_manual']) delete extra[k]; };
+    for (const m of ctx().chat) {
+        strip(m.extra);
+        for (const info of m.swipe_info || []) strip(info?.extra);
+    }
+    runtime.retries.clear();
+    runtime.pendingFix = null;
+}
+
+async function loadScenario(scenario, { confirm = true, reset = false } = {}) {
     const c = ctx();
     if (!c.getCurrentChatId()) {
         toastr.warning('Open a chat first.', 'Arbiter');
@@ -413,8 +452,14 @@ async function loadScenario(scenario, { confirm = true } = {}) {
     A.createState(scenario, { playerName: c.name1 });
     const recorded = c.chat.some(m => m.extra?.arbiter || m.extra?.arbiter_ai);
     if (confirm && recorded) {
-        const ok = await c.callGenericPopup('This chat already has Arbiter turns recorded. Replace its scenario? Recorded turns will be replayed on top of the new one.', c.POPUP_TYPE.CONFIRM);
+        const ok = await c.callGenericPopup(reset
+            ? 'This chat already has an Arbiter world. Start over? Everything Arbiter recorded on its messages (turns, learned details, facts, manual fixes) will be erased. The messages themselves are not touched.'
+            : 'This chat already has Arbiter turns recorded. Replace its scenario? Recorded turns will be replayed on top of the new one.', c.POPUP_TYPE.CONFIRM);
         if (!ok) return false;
+    }
+    if (reset && recorded) {
+        clearRecorded();
+        await c.saveChat();
     }
     c.chatMetadata[MODULE] = { scenario: A.clone(scenario), playerName: c.name1, enabled: true };
     await c.saveMetadata();
@@ -463,7 +508,7 @@ async function seedFromLastReply() {
 }
 
 async function startOpenWorld() {
-    if (await loadScenario(blankScenario())) {
+    if (await loadScenario(blankScenario(), { reset: true })) {
         try {
             await seedFromLastReply();
         } catch (err) {
@@ -518,6 +563,10 @@ async function manualMove(who, to) {
     const whoId = A.resolveRef(state, who, { includeHidden: true });
     const toId = A.resolveRef(state, to, { kinds: ['place', 'person', 'item'] });
     if (!whoId || !toId) throw new Error(`Could not find ${!whoId ? who : to}.`);
+    const [w, t] = [state.entities[whoId], state.entities[toId]];
+    if (w.kind === 'place' || w.kind === 'door') throw new Error(`${w.name} is a ${w.kind}; only people and items can be moved.`);
+    if (w.kind === 'person' && t.kind !== 'place') throw new Error(`${w.name} is a person, so the destination must be a place.`);
+    if (whoId === toId || (t.kind === 'item' && !t.container)) throw new Error(`${w.name} cannot be put in ${t.name}.`);
     const after = A.clone(state);
     after.entities[whoId].parent = toId;
     if (after.entities[whoId].kind === 'item') after.entities[whoId].hidden = false;
@@ -628,10 +677,53 @@ function renderPanel() {
             }
         }
     }
+    html.push(factsHtml(state));
     if (runtime.log.length) {
         html.push(`<details class="arbiter-log"><summary>Activity</summary><pre>${escapeHtml(runtime.log.slice().reverse().join('\n'))}</pre></details>`);
     }
     el.innerHTML = html.join('');
+}
+
+/** The fact list: what the engine holds true, who knows it, and buttons to correct it by hand. */
+function factsHtml(state) {
+    const facts = Object.values(state.facts);
+    const retired = Object.values(state.retired || {});
+    if (!facts.length && !retired.length) return '';
+    const everyone = Object.values(state.entities).filter(e => e.kind === 'person').length;
+    const rows = facts.map(f => {
+        const knowers = A.knowersOf(state, f.id);
+        const who = knowers.length === 0 ? 'nobody knows' : knowers.length === everyone && everyone > 2 ? 'everyone knows'
+            : `known to ${knowers.map(k => k.name + (k.val === f.truth ? '' : ' (believes otherwise)')).join(', ')}`;
+        return `<li class="arbiter-fact${f.truth ? '' : ' arbiter-fact-false'}">
+          <span class="arbiter-fact-text">${escapeHtml(A.fixCaps(f.text))}${f.secret ? ' <span class="arbiter-mood">(secret)</span>' : ''}
+            <div class="arbiter-dice">${escapeHtml(who)}</div></span>
+          <button type="button" class="menu_button" data-arbiter-fact="${escapeHtml(f.id)}" data-act="toggle" title="Switch between true and false">${f.truth ? 'true' : 'false'}</button>
+          <button type="button" class="menu_button" data-arbiter-fact="${escapeHtml(f.id)}" data-act="delete" title="Delete this fact. It will not be learned again.">✕</button>
+        </li>`;
+    });
+    const gone = retired.map(f => `<li class="arbiter-fact arbiter-fact-deleted">
+          <span class="arbiter-fact-text">${escapeHtml(A.fixCaps(f.text))}</span>
+          <button type="button" class="menu_button" data-arbiter-fact="${escapeHtml(f.id)}" data-act="restore" title="Bring this fact back">restore</button>
+        </li>`);
+    return `<details class="arbiter-facts" id="arbiter_facts"${runtime.factsOpen ? ' open' : ''}><summary>Facts (${facts.length})</summary>
+      <ul class="arbiter-list">${rows.join('')}</ul>
+      ${gone.length ? `<div class="arbiter-dice">Deleted</div><ul class="arbiter-list">${gone.join('')}</ul>` : ''}</details>`;
+}
+
+async function editFact(id, act) {
+    const meta = chatMeta();
+    if (!meta?.scenario) return;
+    const state = rebuild();
+    const edits = (meta.factEdits ||= {});
+    const e = { ...(Object.hasOwn(edits, id) ? edits[id] : {}) };
+    if (act === 'toggle' && Object.hasOwn(state.facts, id)) e.truth = !state.facts[id].truth;
+    else if (act === 'delete') e.deleted = true;
+    else if (act === 'restore') delete e.deleted;
+    else return;
+    if (Object.keys(e).length) edits[id] = e;
+    else delete edits[id];
+    await ctx().saveMetadata();
+    renderPanel();
 }
 
 async function showText(title, text) {
@@ -691,13 +783,19 @@ function settingsHtml() {
       <select id="arbiter_profile" class="text_pole"></select>
       <label class="checkbox_label"><input type="checkbox" id="arbiter_check"> Check replies; regenerate when they break the rules</label>
       <label class="arbiter-inline">Automatic regenerations per turn <input type="number" id="arbiter_retries" class="text_pole" min="0" max="3" step="1"></label>
-      <label class="checkbox_label"><input type="checkbox" id="arbiter_agency"> Count writing the user's character's words or actions as a rule break</label>
+      <label for="arbiter_agency">When a reply writes words or actions for your character</label>
+      <select id="arbiter_agency" class="text_pole">
+        <option value="warn">Show a warning</option>
+        <option value="regenerate">Regenerate the reply</option>
+        <option value="off">Ignore it</option>
+      </select>
       <label class="checkbox_label"><input type="checkbox" id="arbiter_ingest"> Learn new details from replies</label>
       <label class="checkbox_label"><input type="checkbox" id="arbiter_quick"> Read simple messages locally (no parser call for "I go to the inn")</label>
       <label for="arbiter_policy">When a reply changes the stakes (items gained, doors unlocked)</label>
       <select id="arbiter_policy" class="text_pole">
-        <option value="flag">Don't accept it; correct it next turn</option>
-        <option value="accept">Accept it into the world</option>
+        <option value="fair">Accept it, unless it contradicts something settled</option>
+        <option value="flag">Don't accept it; correct it next turn (strict)</option>
+        <option value="accept">Accept everything</option>
       </select>
       <label class="checkbox_label"><input type="checkbox" id="arbiter_hide"> Character mode: leave out messages this character did not witness</label>
       <label class="checkbox_label"><input type="checkbox" id="arbiter_toasts"> Show turn results as notifications</label>
@@ -712,7 +810,7 @@ function bindSettings() {
     const bindCheck = (id, key) => $(id).prop('checked', !!s[key]).on('change', function () { s[key] = !!this.checked; save(); renderPanel(); });
     bindCheck('#arbiter_enabled', 'enabled');
     bindCheck('#arbiter_check', 'checkReplies');
-    bindCheck('#arbiter_agency', 'agencyCheck');
+    $('#arbiter_agency').val(s.agencyMode).on('change', function () { s.agencyMode = this.value; save(); });
     bindCheck('#arbiter_ingest', 'ingest');
     bindCheck('#arbiter_quick', 'quickParse');
     bindCheck('#arbiter_hide', 'hideUnwitnessed');
@@ -720,7 +818,14 @@ function bindSettings() {
     $('#arbiter_retries').val(s.maxRetries).on('input', function () { s.maxRetries = Math.max(0, Math.min(3, Number(this.value) || 0)); save(); });
     $('#arbiter_policy').val(s.ingestPolicy).on('change', function () { s.ingestPolicy = this.value; save(); });
     $('#arbiter_profile').html(profileOptions()).on('change', function () { s.helperProfile = this.value; save(); });
-    $('#arbiter_load_demo').on('click', () => loadScenario(keepGate));
+    $('#arbiter_state').on('click', '[data-arbiter-fact]', function () {
+        editFact(this.dataset.arbiterFact, this.dataset.act).catch(err => toastr.error(err.message, 'Arbiter'));
+    });
+    // "toggle" does not bubble, so also catch it on the way down.
+    document.getElementById('arbiter_state')?.addEventListener('toggle', ev => {
+        if (ev.target?.id === 'arbiter_facts') runtime.factsOpen = ev.target.open;
+    }, true);
+    $('#arbiter_load_demo').on('click', () => loadScenario(keepGate, { reset: true }));
     $('#arbiter_open_world').on('click', () => startOpenWorld());
     $('#arbiter_edit').on('click', () => editScenario());
     $('#arbiter_remove').on('click', () => removeScenario());

@@ -7,8 +7,9 @@ import { clone, extractJson, normalizeName, tokens } from './util.js';
 import { diffState } from './diff.js';
 import {
     addBelief, article, holderOf, makeItem, makePerson, makePlace, nameOf, placeOf, resolveRef, peopleAt, visibleItemsAt, inventory,
-    CONTAINER_WORDS, makeDoor, makeUndecidedContainer, doorsAt, meetPartner,
+    CONTAINER_WORDS, makeDoor, makeUndecidedContainer, doorsAt, meetPartner, findPath, isOpenGround, closedContainersAround,
 } from './world.js';
+import { blockingGuards } from './actions.js';
 
 export const INGEST_SYSTEM_PROMPT = `You extract NEW concrete facts from a roleplay narration for a game engine. Compare the narration with the KNOWN WORLD list and report only what is new.
 Report only things the narration states as actually existing or happening now: not plans, not claims made in dialogue, not metaphors, not guesses.
@@ -21,6 +22,7 @@ Return JSON only, in this shape (use empty lists when there is nothing):
  "facts":[{"text":"<a lasting truth as a plain sentence>","known_by":["<person id>"],"secret":false}],
  "details":[{"about":"<entity id>","detail":"<a short lasting physical detail, e.g. has a scar across his cheek>"}],
  "changes":[{"kind":"moved|gained|lost|opened|unlocked|injured|other","who":"<entity id>","what":"<item or door id or name>","to":"<place id>","text":"<short description>"}]}
+scene.place: if the narration ends in a KNOWN WORLD place, give that place's id. Give a new name only when the characters have actually gone somewhere that is not in the list.
 new_places: places the narration says exist and can be reached (a tavern down the road, a stair to the cellar), not ones only mentioned in passing.
 facts: lasting truths the narration establishes about the world, its people or their history (the bridge is out; the innkeeper is the mayor's brother). A character's words count only when the narration treats them as true. "secret": true if only some characters know it; list them in known_by.
 container: true for anything that can be opened and hold things (a chest, a box, a wardrobe).
@@ -111,8 +113,13 @@ function addNote(entity, detail) {
  * Apply extracted details according to policy.
  * @param {object} state current world (not modified)
  * @param {object|string} extracted parsed JSON or raw LLM text
- * @param {{policy?: 'flag'|'accept', openMove?: boolean, delegated?: string[]}} [opts] flag: stakes-changing claims are not
- *   applied, only reported. delegated: things the engine asked the narrator to settle this turn; what the reply says is accepted.
+ * @param {{policy?: 'fair'|'flag'|'accept', openMove?: boolean, delegated?: string[], reply?: string}} [opts]
+ *   policy, for things the narrator did on its own (moved the scene, handed something over, hurt someone):
+ *     'fair'   accept them unless they contradict something settled (a locked door, a guard, a closed box) or
+ *              touch what a scenario author wrote; that stays strict.
+ *     'flag'   strict: never applied, only reported, and the next report corrects them.
+ *     'accept' everything is applied.
+ *   delegated: things the engine asked the narrator to settle this turn; what the reply says is accepted.
  * @returns {{ops: object[], accepted: string[], flagged: string[], state: object}}
  */
 export function applyIngest(state, extracted, { policy = 'flag', openMove = false, delegated = [], reply = '' } = {}) {
@@ -131,17 +138,49 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
     const open = s.growth !== 'closed';
     const list = v => (Array.isArray(v) ? v : []);
     const decided = new Set(list(delegated).filter(id => s.entities[id]));
+    const fair = policy === 'fair';
+    const grownThing = id => !!id && !!s.entities[id]?.origin; // made during play, not by a scenario author
+    /** Could the player simply have walked there? No locked or unsettled door, no guard in the way. */
+    const wayIsClear = (from, to) => {
+        const path = findPath(s, from, to);
+        // No route on the map: a scene cut between places that both grew during play is the narrator's to make.
+        if (!path) return isOpenGround(s, from) && s.entities[to]?.origin === 'grown';
+        let at = from;
+        for (const exit of path) {
+            const door = exit.door ? s.entities[exit.door] : null;
+            if (door && !door.open && (door.locked || door.undecided)) return false;
+            if (blockingGuards(s, s.player, at, { door: exit.door, to: exit.to }).length) return false;
+            at = exit.to;
+        }
+        return true;
+    };
+    /** The narrator moved the scene: companions and people the reply names as coming along are there too. */
+    const bringAlong = (from, to) => {
+        for (const id of peopleAt(s, from, { includeDown: true })) {
+            const p = s.entities[id];
+            if (id === s.player) continue;
+            const first = String(p.name).replace(/^(the|a|an)\s+/i, '').split(/\s+/)[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const named = !!p.origin && !!first && new RegExp(`(^|[^A-Za-z])${first}([^A-Za-z]|$)`, 'i').test(String(reply || ''));
+            if (p.following === s.player || named) {
+                p.parent = to;
+                accepted.push(`${p.name} is there too`);
+            }
+        }
+    };
 
     // Where the scene ends: names an unnamed opening, or settles where an open-ended move ("I leave") went.
     const scene = data.scene && typeof data.scene === 'object' ? data.scene : null;
     if (scene?.place) {
         const sceneName = cleanName(scene.place);
-        const known = resolveRef(s, scene.place, { kinds: ['place'], minScore: 0.7 });
+        // A looser match counts when it points at where we already are ("the anime and gaming store" for "anime store").
+        const loose = resolveRef(s, scene.place, { kinds: ['place'], minScore: 0.5 });
+        const known = loose === here ? here : resolveRef(s, scene.place, { kinds: ['place'], minScore: 0.7 });
         const place = s.entities[here];
         if (known && known !== here) {
-            if (openMove || policy === 'accept') {
+            if (openMove || policy === 'accept' || (fair && wayIsClear(here, known))) {
                 player.parent = known;
                 accepted.push(`${player.name} is now in ${nameOf(s, known)}`);
+                if (!openMove) bringAlong(here, known);
                 for (const d of doorsAt(s, here).map(id => s.entities[id])) {
                     if (decided.has(d.id) && d.between.includes(known)) Object.assign(d, { open: true, locked: false, undecided: false });
                 }
@@ -155,10 +194,11 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
             place.unnamed = false;
             if (!place.desc && scene.description) place.desc = String(scene.description).slice(0, 200);
             accepted.push(`This place is ${sceneName}`);
-        } else if (!known && open && openMove) {
+        } else if (!known && open && (openMove || (fair && isOpenGround(s, here)))) {
             const id = makePlace(s, { name: scene.place, from: here, desc: String(scene.description || '').slice(0, 200) });
             player.parent = id;
             accepted.push(`New place: ${sceneName}; ${player.name} is now there`);
+            if (!openMove) bringAlong(here, id);
         } else if (known === here && place && !place.desc && scene.description) {
             place.desc = String(scene.description).slice(0, 200);
         }
@@ -224,7 +264,8 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
         const existing = resolveRef(s, it.name, { kinds: ['item'], near: s.player, includeHidden: true, minScore: 0.75 });
         if (existing) continue;
         const holder = it.held_by ? resolveRef(s, it.held_by, { kinds: ['person'] }) : null;
-        if (holder === s.player && policy !== 'accept') {
+        // The player gaining something from nowhere: fine where the world is open, not in a place an author wrote.
+        if (holder === s.player && policy !== 'accept' && !(fair && isOpenGround(s, placeOf(s, s.player)))) {
             flagged.push(`${player.name} suddenly has ${article(it.name)}`);
             continue;
         }
@@ -247,31 +288,47 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
         const desc = c.text || `${c.kind} ${c.what || ''}`.trim();
         let consistent = false;
         let apply = null;
+        let ok = false; // under the fair policy: nothing settled stands in its way
         switch (c.kind) {
             case 'moved':
                 consistent = !!who && !!to && placeOf(s, who) === to;
                 if (who && to && s.entities[who].kind === 'person') apply = () => { s.entities[who].parent = to; };
+                // People made during play go where the narrator sends them; the player only where the way is clear.
+                ok = !!who && !!to && (who === s.player ? wayIsClear(placeOf(s, who), to) : grownThing(who));
                 break;
             case 'gained':
                 consistent = !!who && !!what && holderOf(s, what) === who;
-                if (who && what) apply = () => { s.entities[what].parent = who; };
+                if (who && what) apply = () => { s.entities[what].parent = who; s.entities[what].hidden = false; };
+                ok = grownThing(what) && !s.entities[what].hidden && closedContainersAround(s, what).length === 0;
                 break;
             case 'lost':
                 consistent = !!who && !!what && holderOf(s, what) !== who;
                 if (who && what) apply = () => { s.entities[what].parent = placeOf(s, who); };
+                ok = grownThing(what);
                 break;
             case 'opened': case 'unlocked': {
                 const e = what ? s.entities[what] : null;
                 const l = e ? (e.kind === 'door' ? e : e.container) : null;
                 consistent = !!l && (c.kind === 'opened' ? l.open : !l.locked);
                 if (l) apply = () => { if (c.kind === 'opened') l.open = true; l.locked = false; l.undecided = false; };
+                // Among things made during play, anyone can open what is not locked. A settled lock does not open
+                // by narration alone, and an author's doors and boxes (which may be guarded) stay with the rules.
+                ok = !!l && grownThing(what) && (l.undecided || (c.kind === 'opened' && !l.locked));
                 break;
             }
-            default:
+            default: {
+                // "injured", "other": nothing the rules track. Fair: keep it as a note on whoever it happened to.
                 consistent = false;
+                const e = who ? s.entities[who] : null;
+                if (fair && c.text) {
+                    if (e && grownThing(who)) addNote(e, c.text);
+                    accepted.push(`Noted: ${String(c.text).slice(0, 120)}`);
+                    continue;
+                }
+            }
         }
         if (consistent) continue;
-        if ((policy === 'accept' || (what && decided.has(what))) && apply) {
+        if ((policy === 'accept' || (fair && ok) || (what && decided.has(what))) && apply) {
             apply();
             accepted.push(`Change accepted: ${desc}`);
         } else {
@@ -285,7 +342,8 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
             const text = String(f?.text || '').trim().replace(/\.$/, '');
             if (!text || text.length > 200) continue;
             const words = new Set(tokens(text));
-            const duplicate = Object.values(s.facts).some(x => {
+            // Also against facts the user deleted by hand: those are not to come back.
+            const duplicate = [...Object.values(s.facts), ...Object.values(s.retired || {})].some(x => {
                 const other = new Set(tokens(x.text));
                 const shared = [...words].filter(w => other.has(w)).length;
                 return shared / Math.max(1, new Set([...words, ...other]).size) >= 0.6;

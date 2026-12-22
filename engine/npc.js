@@ -151,7 +151,7 @@ function act(ctx, npcId, choice, s) {
                 break;
             }
             const exit = ctx.rng.pick(exits);
-            if (exit.door) state.entities[exit.door].open = true;
+            if (exit.door) Object.assign(state.entities[exit.door], { open: true, undecided: false });
             npc.parent = exit.to;
             out.text = `${npc.name} flees to ${theName(state, exit.to)}.`;
             out.limits.push(`${npc.name} is gone from ${theName(state, here)}`);

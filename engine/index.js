@@ -12,7 +12,7 @@
 //   5. buildIngestPrompt + applyIngest             -> accept harmless new details, flag the rest
 //   Rebuild any time with replay(createState(scenario), listOfOps).
 
-export { createState, placeOf, holderOf, holds, inventory, peopleAt, resolveRef, nameOf, factText, makePlace, isOpenGround, isUndecided } from './world.js';
+export { createState, placeOf, holderOf, holds, inventory, peopleAt, resolveRef, nameOf, factText, makePlace, isOpenGround, isUndecided, applyFactEdits, knowersOf } from './world.js';
 export { resolveTurn } from './turn.js';
 export { buildParsePrompt, normalizeParsed, PARSER_SYSTEM_PROMPT, knownEntities } from './parse.js';
 export { quickParse } from './quickparse.js';

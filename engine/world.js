@@ -31,6 +31,8 @@ export function createState(scenario, { playerName, characterName } = {}) {
         qualities: { tension: 0, alarm: 0, ...(sc.qualities || {}) },
         entities: {},
         facts: {},
+        // Facts the user deleted by hand. Kept aside so the same fact is not simply learned again.
+        retired: {},
         storylets: clone(sc.storylets || []),
         fired: [],
         firedAt: {},
@@ -124,7 +126,46 @@ export function createState(scenario, { playerName, characterName } = {}) {
             addBelief(state, who, { src: 'start', fact: id, val: truth, text: factText(state, id, truth) });
         }
     }
+    // A scenario that cannot be played is refused here, not discovered later as a crash.
+    const player = state.entities[state.player];
+    if (!player || player.kind !== 'person') throw new Error(`The scenario's player ("${state.player}") is not one of its people.`);
+    if (!placeOf(state, state.player)) throw new Error(`The player's starting place ("${player.parent ?? 'none'}") is not one of the scenario's places.`);
     return state;
+}
+
+/**
+ * Corrections the user made to the fact list by hand: {factId: {deleted?: true, truth?: boolean}}.
+ * Applied on top of a rebuilt state, so they hold however the messages are swiped or deleted.
+ * A deleted fact is forgotten by everyone and set aside; flipping a fact's truth also corrects everyone
+ * who saw it for themselves (what someone was merely told stays as they were told it).
+ */
+export function applyFactEdits(state, edits) {
+    for (const [id, e] of Object.entries(edits || {})) {
+        const fact = Object.hasOwn(state.facts, id) ? state.facts[id] : null;
+        if (!fact || !e) continue;
+        const people = Object.values(state.entities).filter(p => p.kind === 'person' && Array.isArray(p.beliefs));
+        if (e.deleted) {
+            (state.retired ||= {})[id] = fact;
+            delete state.facts[id];
+            for (const p of people) p.beliefs = p.beliefs.filter(b => b.fact !== id);
+        } else if (typeof e.truth === 'boolean' && e.truth !== fact.truth) {
+            fact.truth = e.truth;
+            for (const p of people) {
+                for (const b of p.beliefs) {
+                    if (b.fact === id && b.src === 'saw') { b.val = e.truth; b.text = factText(state, id, e.truth); }
+                }
+            }
+        }
+    }
+    return state;
+}
+
+/** Who holds a belief about this fact, and what they think: [{id, name, val}]. */
+export function knowersOf(state, factId) {
+    return Object.values(state.entities)
+        .filter(p => p.kind === 'person')
+        .map(p => ({ id: p.id, name: p.name, val: p.beliefs?.find(b => b.fact === factId)?.val }))
+        .filter(k => k.val !== undefined);
 }
 
 /** Text for "fact X is true/false", e.g. "It is not true that Wren is the Duke's son". */
@@ -343,7 +384,8 @@ function nameScore(query, candidateNames) {
 export function resolveRef(state, ref, { kinds = null, near = null, includeHidden = false, minScore = 0.5 } = {}) {
     if (ref === null || ref === undefined || ref === '') return null;
     const raw = String(ref).trim();
-    const direct = state.entities[raw];
+    // Own entries only: a model answering "constructor" must not reach JavaScript's built-ins.
+    const direct = Object.hasOwn(state.entities, raw) ? state.entities[raw] : null;
     if (direct && (!kinds || kinds.includes(direct.kind))) return raw;
     const pronoun = normalizeName(raw);
     if (['me', 'i', 'myself', 'you', 'yourself', 'player', 'user'].includes(pronoun) && (!kinds || kinds.includes('person'))) {
@@ -352,6 +394,7 @@ export function resolveRef(state, ref, { kinds = null, near = null, includeHidde
     let bestId = null;
     let bestScore = 0;
     for (const e of Object.values(state.entities)) {
+        if (!e || !e.id || !e.name) continue; // never trip over a damaged entry
         if (kinds && !kinds.includes(e.kind)) continue;
         if (e.kind === 'item' && e.hidden && !includeHidden) continue;
         let score = nameScore(raw, [e.name, e.id.replace(/_/g, ' '), ...(e.aliases || [])]);
