@@ -181,6 +181,7 @@ In the browser console, `Arbiter.world()` returns the full state.
 | Check replies; regenerate when they break the rules | on | Hard rules (action outcomes, arrivals, secrets) trigger a regeneration. Minor ones only show as warnings. No call is made on a turn with no hard rule to check |
 | Automatic regenerations per turn | 1 | 0 keeps every reply and only reports problems |
 | When a reply writes words or actions for your character | Show a warning | Or regenerate the reply, or ignore it. Many character cards narrate small actions for you, so regenerating can trigger often |
+| Extra tokens for helper calls (thinking models) | 0 | Added to every helper call's answer length. A model that reasons before answering can spend the whole allowance thinking and return nothing; when that happens Arbiter retries with more room and raises this by itself. Turning reasoning off for the helper's connection is faster |
 | Learn new details from replies | on | Also decides what notable new things are (see Open world) |
 | Read simple messages locally | on | "I go to the inn", "I search the room", "I leave", a plain greeting, OOC: no parser call. Anything else still goes to the helper |
 | When a reply makes something happen on its own | Accept it, unless it contradicts something settled | Or strict (never accept; correct it next turn), or accept everything. See Open world |

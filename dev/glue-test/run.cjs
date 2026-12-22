@@ -261,6 +261,33 @@ server.listen(8765, '127.0.0.1', async () => {
         check('activity log is step by step, with reasons for what was left out', missing.length === 0, missing.join(' ') || undefined);
         check('the panel shows the log and the left-out lines', await ev(() => /Activity \(\d+ lines\)/.test(document.querySelector('#arbiter_log summary').textContent) && /left out: detail "is green"/.test(document.querySelector('#arbiter_state').textContent)));
 
+        // A thinking model that returns nothing: asked again with more room, and the extra room is kept.
+        await ev(() => {
+            fake.helperReplies.length = 0;
+            fake.chat.push({ name: 'Wren', is_user: true, mes: 'I ask the guard about the bell.', send_date: 't11', extra: {} });
+            fake.helperReplies.push('', JSON.stringify({ actions: [{ type: 'say', target: 'guard', speech: 'What is the bell for?', intent: 'ask' }] }));
+        });
+        const lenses = await ev(() => { fake.lengths = []; const g = SillyTavern.getContext; const orig = g().generateRaw;
+            window.SillyTavern.getContext = () => { const x = g(); x.generateRaw = a => { fake.lengths.push(a.responseLength); return orig(a); }; return x; }; return true; });
+        await ev(() => window.arbiterInterceptor(fake.chat.map(m => ({ ...m })), 8000, () => {}, 'normal'));
+        const boost = await ev(() => ({ lengths: fake.lengths, extra: fake.extensionSettings.arbiter.helperExtraTokens, type: fake.chat[7].extra.arbiter.record.results[0].type, log: Arbiter.runtime.log.join('\n') }));
+        check('an empty helper answer is retried with more room, and the room is kept', boost.lengths[0] === 700 && boost.lengths[1] === 2700 && boost.extra === 2000 && boost.type === 'say' && /EMPTY/.test(boost.log), JSON.stringify(boost.lengths));
+        await ev(() => { fake.extensionSettings.arbiter.helperExtraTokens = 0; fake.chat.splice(7); });
+
+        // An open world whose opening could not be read is read before the first turn instead.
+        await ev(() => { fake.chat.splice(1); fake.helperReplies.length = 0; fake.helperReplies.push('', '', ''); });
+        await ev(() => $('#arbiter_open_world').trigger('click'));
+        await waitFor(() => fake.chatMetadata.arbiter?.scenario?.growth === 'open' && fake.chatMetadata.arbiter.seedTries === 1, 'failed seed');
+        await ev(() => {
+            fake.extensionSettings.arbiter.helperExtraTokens = 0;
+            fake.chat.push({ name: 'Wren', is_user: true, mes: 'I wait.', send_date: 't12', extra: {} });
+            fake.helperReplies.push(JSON.stringify({ scene: { place: 'the gatehouse' }, new_people: [{ name: 'Old Tam', where: 'here' }] }));
+            return window.arbiterInterceptor(fake.chat.map(m => ({ ...m })), 8000, () => {}, 'normal');
+        });
+        const seeded = await ev(() => ({ ok: fake.chatMetadata.arbiter.seeded, tam: Object.values(Arbiter.world().entities).some(e => e.name === 'Old Tam'), on: !!fake.chat[0].extra.arbiter_manual?.length }));
+        check('a failed opening read is retried before the first turn', seeded.ok === true && seeded.tam && seeded.on, JSON.stringify(seeded));
+        await ev(() => { fake.extensionSettings.arbiter.helperExtraTokens = 0; });
+
         // Starting over erases what was recorded on the messages.
         await ev(() => { fake.chatMetadata.arbiter.factEdits = { dukes_son: { deleted: true } }; });
         await ev(() => $('#arbiter_load_demo').trigger('click'));

@@ -31,6 +31,7 @@ const DEFAULTS = Object.freeze({
     parseTokens: 700,
     checkTokens: 250,
     ingestTokens: 800,
+    helperExtraTokens: 0,
     quickParse: true,
 });
 
@@ -162,31 +163,85 @@ function flaggedBefore(ui) {
 // ---------------------------------------------------------------------------------------------
 // Helper LLM calls (parser, checker, detail extractor)
 
-async function callHelper(system, user, maxTokens, label = 'helper') {
+/** Why a model's response held no answer text, as far as the response says: thinking that ate the allowance, a filter, a cut-off. */
+function emptyReason(data) {
+    if (!data || typeof data !== 'object') return '';
+    const choice = data.choices?.[0];
+    const cand = data.candidates?.[0];
+    const thought = choice?.message?.reasoning_content ?? choice?.message?.reasoning ?? choice?.reasoning ?? data.reasoning ?? data.thinking
+        ?? (Array.isArray(data.content) ? data.content.filter(p => p?.type === 'thinking').map(p => p.thinking).join('') : '');
+    const finish = choice?.finish_reason ?? cand?.finishReason ?? data.stop_reason ?? data.done_reason ?? '';
+    const block = data.promptFeedback?.blockReason ?? data.prompt_feedback?.block_reason ?? '';
+    const bits = [];
+    if (block) bits.push(`the provider blocked the prompt (${block})`);
+    if (finish) bits.push(`finish reason "${finish}"`);
+    if (thought) bits.push(`it wrote ${String(thought).length} characters of reasoning and then no answer`);
+    return bits.join('; ');
+}
+
+/** One request to the helper model. Returns {text, why}: an empty answer is a result here, not an exception. */
+async function helperRequest(messages, maxTokens) {
     const c = ctx();
     const s = settings();
-    const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
-    const start = Date.now();
-    const size = system.length + user.length;
+    if (s.helperProfile) {
+        const res = await c.ConnectionManagerRequestService.sendRequest(s.helperProfile, messages, maxTokens, {
+            stream: false, extractData: true, includePreset: true, includeInstruct: true,
+        });
+        const text = typeof res === 'string' ? res : (res?.content ?? '');
+        return { text, why: String(text).trim() ? '' : (res?.reasoning ? `it wrote ${String(res.reasoning).length} characters of reasoning and then no answer` : emptyReason(res)) };
+    }
+    if (typeof c.generateRawData === 'function' && typeof c.extractMessageFromData === 'function') {
+        // The raw response, so an empty answer can be explained.
+        const data = await c.generateRawData({ prompt: messages, responseLength: maxTokens });
+        const text = String(c.extractMessageFromData(data) ?? '');
+        return { text, why: text.trim() ? '' : emptyReason(data) };
+    }
     try {
-        let out;
-        if (s.helperProfile) {
-            const res = await c.ConnectionManagerRequestService.sendRequest(s.helperProfile, messages, maxTokens, {
-                stream: false, extractData: true, includePreset: true, includeInstruct: true,
-            });
-            out = typeof res === 'string' ? res : (res?.content ?? '');
-        } else {
-            out = await c.generateRaw({ prompt: messages, responseLength: maxTokens, trimNames: false });
-        }
-        log(`  ${label} call: ${((Date.now() - start) / 1000).toFixed(1)}s, prompt about ${Math.round(size / 4)} tokens, answer ${String(out ?? '').length} characters`);
-        return out;
+        return { text: await c.generateRaw({ prompt: messages, responseLength: maxTokens, trimNames: false }), why: '' };
     } catch (err) {
-        log(`  ${label} call FAILED after ${((Date.now() - start) / 1000).toFixed(1)}s: ${err.message}`);
+        if (/no message generated/i.test(err?.message || '')) return { text: '', why: '' };
         throw err;
     }
 }
 
-/** Ask the helper to read a reply; one retry if its answer isn't JSON. Returns the applyIngest result. */
+const EXTRA_STEPS = [2000, 6000];
+
+async function callHelper(system, user, maxTokens, label = 'helper') {
+    const s = settings();
+    const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+    const size = system.length + user.length;
+    const attempt = async (budget, name) => {
+        const start = Date.now();
+        try {
+            const res = await helperRequest(messages, budget);
+            const text = String(res.text ?? '');
+            log(`  ${name} call: ${((Date.now() - start) / 1000).toFixed(1)}s, prompt about ${Math.round(size / 4)} tokens, allowed ${budget} tokens, answer ${text.length} characters${text.trim() ? '' : ` (EMPTY${res.why ? `: ${res.why}` : ''})`}`);
+            return { text, why: res.why };
+        } catch (err) {
+            log(`  ${name} call FAILED after ${((Date.now() - start) / 1000).toFixed(1)}s: ${err.message}`);
+            throw err;
+        }
+    };
+    let extra = Math.max(0, Number(s.helperExtraTokens) || 0);
+    let res = await attempt(maxTokens + extra, label);
+    if (res.text.trim()) return res.text;
+    // An empty answer is most often a thinking model that spent its whole allowance on reasoning.
+    // Give it more room once; if that works, keep the extra room so later calls do not pay for a failed first try.
+    const more = EXTRA_STEPS.find(x => x > extra);
+    if (more) {
+        res = await attempt(maxTokens + more, `${label} (again, more room)`);
+        if (res.text.trim()) {
+            s.helperExtraTokens = more;
+            ctx().saveSettingsDebounced();
+            $('#arbiter_extra_tokens').val(more);
+            note(`The helper model returned nothing with ${maxTokens + extra} tokens allowed and answered with ${maxTokens + more}, so it is probably thinking before it answers. `
+                + `Helper calls now get ${more} extra tokens (Arbiter settings). Turning reasoning off for the helper's connection would make every turn faster.`, 'warning');
+            return res.text;
+        }
+    }
+    throw new Error(`the helper model returned no text${res.why ? ` (${res.why})` : ''}. Check that the connection works for a plain message, that its response is not being filtered, and that reasoning is off or has room`);
+}
+
 async function readReply(state, prompt, opts) {
     const tokens = settings().ingestTokens;
     let raw = await callHelper(prompt.system, prompt.user, tokens, 'Reader');
@@ -318,7 +373,7 @@ function hideUnwitnessed(coreChat, state) {
 }
 
 /** The previous reply is still being read into the world: wait, so this turn is not resolved against a stale one. */
-async function waitForReading(timeoutMs = 60000) {
+async function waitForReading(timeoutMs = 180000) {
     const prefix = `${ctx().getCurrentChatId()}|`;
     const reading = () => [...runtime.busy].some(k => k.startsWith(prefix));
     if (!reading()) return;
@@ -333,6 +388,7 @@ async function prepareTurn(coreChat, type) {
     const s = settings();
     const chat = c.chat;
     await waitForReading();
+    await seedIfOwed();
     const ui = lastUserIndex(chat.length);
     if (ui < 0) return;
     const replyExists = chat.slice(ui + 1).some(m => !m.is_user && !m.is_system);
@@ -559,12 +615,53 @@ function blankScenario() {
 }
 
 /** Read the latest narration (usually the greeting) into the world: where we are, who is here, what exists. */
+/**
+ * Read the opening scene into a new open world. One at a time per chat; the next turn waits for it.
+ * If it fails (the helper was unreachable or silent), the world stays marked as not yet seeded and the
+ * next turn tries once more before it resolves anything.
+ */
 async function seedFromLastReply() {
     const c = ctx();
+    const chatId = c.getCurrentChatId();
+    const jobKey = `${chatId}|seed`;
+    if (runtime.busy.has(jobKey)) return;
+    const meta = chatMeta();
+    runtime.busy.add(jobKey);
+    try {
+        await seedNow();
+        if (meta && c.getCurrentChatId() === chatId) {
+            meta.seeded = true;
+            await c.saveMetadata();
+        }
+    } catch (err) {
+        if (meta) meta.seedTries = (meta.seedTries || 0) + 1;
+        throw err;
+    } finally {
+        runtime.busy.delete(jobKey);
+        renderPanel();
+    }
+}
+
+async function seedIfOwed() {
+    const meta = chatMeta();
+    if (!meta?.scenario || meta.scenario.growth !== 'open' || meta.seeded !== false || (meta.seedTries || 0) >= 3) return;
+    try {
+        log('The opening scene has not been read into the world yet; trying again before this turn.');
+        await seedFromLastReply();
+    } catch (err) {
+        note(`Could not read the opening scene: ${err.message}`, 'warning');
+    }
+}
+
+async function seedNow() {
+    const c = ctx();
+    // The opening is the last AI message before the player's first message.
+    const firstUser = c.chat.findIndex(m => m.is_user);
     let idx = -1;
-    for (let i = c.chat.length - 1; i >= 0; i--) if (!c.chat[i].is_user && !c.chat[i].is_system) { idx = i; break; }
+    for (let i = (firstUser < 0 ? c.chat.length : firstUser) - 1; i >= 0; i--) if (!c.chat[i].is_user && !c.chat[i].is_system) { idx = i; break; }
+    if (idx < 0) for (let i = c.chat.length - 1; i >= 0; i--) if (!c.chat[i].is_user && !c.chat[i].is_system) { idx = i; break; }
     if (idx < 0) return;
-    const state = rebuild();
+    const state = rebuild(idx);
     const p = A.buildIngestPrompt(state, { reply: c.chat[idx].mes });
     note('Reading the opening scene into the world…', 'info');
     // The opening establishes the starting situation, so accept it as given (including what the player carries).
@@ -578,7 +675,12 @@ async function seedFromLastReply() {
 }
 
 async function startOpenWorld() {
+    if (runtime.busy.has(`${ctx().getCurrentChatId()}|seed`)) {
+        toastr.info('Still reading the opening scene. One moment.', 'Arbiter');
+        return;
+    }
     if (await loadScenario(blankScenario(), { reset: true })) {
+        chatMeta().seeded = false;
         try {
             await seedFromLastReply();
         } catch (err) {
@@ -858,6 +960,7 @@ function settingsHtml() {
       <select id="arbiter_profile" class="text_pole"></select>
       <label class="checkbox_label"><input type="checkbox" id="arbiter_check"> Check replies; regenerate when they break the rules</label>
       <label class="arbiter-inline">Automatic regenerations per turn <input type="number" id="arbiter_retries" class="text_pole" min="0" max="3" step="1"></label>
+      <label class="arbiter-inline" title="Added to the answer length of every helper call. A model that thinks before answering needs this, or its answer comes back empty. Arbiter raises it by itself when that happens.">Extra tokens for helper calls (thinking models) <input type="number" id="arbiter_extra_tokens" class="text_pole" min="0" max="16000" step="500"></label>
       <label for="arbiter_agency">When a reply writes words or actions for your character</label>
       <select id="arbiter_agency" class="text_pole">
         <option value="warn">Show a warning</option>
@@ -890,6 +993,7 @@ function bindSettings() {
     bindCheck('#arbiter_quick', 'quickParse');
     bindCheck('#arbiter_hide', 'hideUnwitnessed');
     bindCheck('#arbiter_toasts', 'toasts');
+    $('#arbiter_extra_tokens').val(s.helperExtraTokens).on('input', function () { s.helperExtraTokens = Math.max(0, Math.min(16000, Number(this.value) || 0)); save(); });
     $('#arbiter_retries').val(s.maxRetries).on('input', function () { s.maxRetries = Math.max(0, Math.min(3, Number(this.value) || 0)); save(); });
     $('#arbiter_policy').val(s.ingestPolicy).on('change', function () { s.ingestPolicy = this.value; save(); });
     $('#arbiter_profile').html(profileOptions()).on('change', function () { s.helperProfile = this.value; save(); });
