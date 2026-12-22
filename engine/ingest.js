@@ -60,6 +60,8 @@ export function buildIngestPrompt(state, { reply, outcomeLines = [], decide = []
     const user = [
         `KNOWN WORLD: ${[...places, ...people, ...doors, ...items].join(' | ')}`,
         facts.length ? `KNOWN FACTS: ${facts.join(' | ')}` : '',
+        state.character && !resolveRef(state, state.character, { kinds: ['person'], minScore: 0.75 })
+            ? `WRITTEN BY: ${state.character}. If ${state.character} is a person in the scene (speaking as "I", or acting in it), not only a narrator, list them in new_people under that name.` : '',
         locks.length ? `LOCKS ELSEWHERE: ${locks.join(' | ')}` : '',
         outcomeLines.length ? `ENGINE OUTCOME (already applied): ${outcomeLines.join(' ')}` : '',
         decide.length ? `DECIDE NOW (the narration settles these; report them in notable): ${decide.filter(id => state.entities[id]).map(id => {

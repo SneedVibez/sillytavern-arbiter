@@ -3,7 +3,7 @@
 // which then goes to the parser LLM as usual. It is deliberately timid: when in doubt, it says null.
 
 import { normalizeName } from './util.js';
-import { resolveRef } from './world.js';
+import { peopleAt, placeOf, resolveRef } from './world.js';
 
 const OOC = /^\s*(\(\(.*\)\)|\(\s*ooc\b.*\)|ooc\s*:.*|\/\/.*|\[\s*ooc\b.*\])\s*$/is;
 const MOVE = /^(?:i\s+|{actor}\s+)?(?:go|goes|walk|walks|head|heads|run|runs|return|returns|step|steps|move|moves|wander|wanders|make my way|makes (?:his|her|their) way)\s+(?:back\s+)?(?:(?:in)?to|into|toward|towards|over to|across to|down to|up to|out to|inside|in)\s+(.+)$/i;
@@ -38,6 +38,9 @@ export function quickParse(state, text) {
     const quoted = raw.match(/^["\u201c]([^"\u201c\u201d]+)["\u201d]$/);
     if (quoted) {
         const words = quoted[1].trim().replace(/[.!,]+$/, '');
+        // Nobody else here: who is being greeted is a judgement call (the chat partner?), so the parser makes it.
+        const others = peopleAt(state, placeOf(state, state.player)).filter(id => id !== state.player);
+        if (!others.length) return null;
         return GREETING.test(words) ? act({ type: 'say', target: null, targetText: '', speech: words, intent: 'chat', claims: [], request: null }) : null;
     }
 

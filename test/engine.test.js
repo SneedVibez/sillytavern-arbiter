@@ -675,3 +675,43 @@ test('a key unlocks and locks for real (the state changes, not just the wording)
     const re = turn(un.state, [{ type: 'lock', target: lockId, instrument: 'brass_key' }]);
     assert.equal(ls(re.state.entities[lockId]).locked, true);
 });
+
+// A character card (not a narrator): the greeting is her talking, in her room.
+const herRoom = () => createState({
+    growth: 'open', player: 'player',
+    places: { start: { name: 'opening scene', origin: 'grown', unnamed: true } },
+    people: { player: { name: '{{user}}', at: 'start' } },
+}, { playerName: 'Wren', characterName: 'Mira' });
+
+test('a character card: the helper is told who is writing, and is asked to add her if she is in the scene', () => {
+    const p = ingestPrompt3(herRoom(), { reply: '"Oh! You\'re early," I say, pushing a stack of books off the bed so you can sit.' });
+    assert.match(p.user, /WRITTEN BY: Mira\. If Mira is a person in the scene/);
+    const seeded = applyIngest(herRoom(), { scene: { place: 'Mira\'s room' }, new_people: [{ name: 'Mira', where: 'here' }] }, { policy: 'accept' }).state;
+    assert.doesNotMatch(ingestPrompt3(seeded, { reply: 'x' }).user, /WRITTEN BY/, 'not asked again once she exists');
+    // The parser is told that "you" is her; "you" as a listener resolves to her, not to the player.
+    assert.match(buildParsePrompt(seeded, { userText: 'I sit down. "Thanks."' }).user, /CHAT PARTNER: mira: Mira\. In the MESSAGE, "you" means Mira/);
+    const parsed = normalizeParsed(seeded, '{"actions":[{"type":"say","target":"you","speech":"Thanks","intent":"chat"}]}');
+    const t = resolveTurn(seeded, parsed, { seed: 's', rng: scriptedRng([]) });
+    assert.match(t.record.results[0].label, /Talk to Mira/);
+});
+
+test('if the opening missed her, speaking to her by name meets her instead of "not here"', () => {
+    const s = herRoom(); // the helper never added her
+    const parsed = normalizeParsed(s, '{"actions":[{"type":"say","target":"Mira","speech":"Nice room","intent":"chat"}]}');
+    const t = resolveTurn(s, parsed, { seed: 's', rng: scriptedRng([]) });
+    assert.notEqual(t.record.results[0].status, 'impossible');
+    assert.match(t.record.results[0].label, /Talk to Mira/);
+    assert.equal(placeOf(t.state, resolveRef(t.state, 'Mira', { kinds: ['person'] })), 'start');
+    // In a place the author wrote, an unknown listener is still "not here".
+    const authored = normalizeParsed(fresh(), '{"actions":[{"type":"say","target":"Mira","speech":"hi","intent":"chat"}]}');
+    assert.equal(resolveTurn(fresh(), authored, { seed: 's', rng: scriptedRng([]) }).record.results[0].status, 'impossible');
+});
+
+test('before she is in the world, the parser is still told who "you" is', () => {
+    assert.match(buildParsePrompt(herRoom(), { userText: '"Hi!"' }).user, /CHAT PARTNER \(not in the ENTITY LIST yet\): Mira\. .*use target "Mira"/);
+});
+
+test('a greeting to an empty room goes to the parser, which knows who the chat partner is', () => {
+    assert.equal(quickParse(herRoom(), '"Hi!"'), null);
+    assert.equal(quickParse(fresh(), '"Hello there!"').actions[0].intent, 'chat', 'with people present it is still read locally');
+});

@@ -18,7 +18,7 @@ function substitutePlayerName(scenario, playerName) {
  * @param {object} scenario
  * @param {{playerName?: string}} [options] playerName replaces {{user}} everywhere in the scenario.
  */
-export function createState(scenario, { playerName } = {}) {
+export function createState(scenario, { playerName, characterName } = {}) {
     const sc = substitutePlayerName(clone(scenario), playerName);
     const state = {
         v: 1,
@@ -38,6 +38,8 @@ export function createState(scenario, { playerName } = {}) {
         style: sc.style || '',
         // 'open': the world grows during play (new places, people, items, facts). 'closed': only what the scenario defines.
         growth: sc.growth === 'closed' ? 'closed' : 'open',
+        // The name the chat's other side writes as (the SillyTavern character): a person in the scene, or just a narrator.
+        character: sc.character || characterName || null,
     };
 
     for (const [id, p] of Object.entries(sc.places || {})) {

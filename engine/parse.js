@@ -100,10 +100,13 @@ export function buildParsePrompt(state, { userText, lastNarration = '' }) {
         .filter(f => !f.secret || playerKnows.has(f.id))
         .map(f => `${f.id}: "${f.text}"`);
     const narration = String(lastNarration || '').slice(-1200);
+    const partner = state.character ? resolveRef(state, state.character, { kinds: ['person'], minScore: 0.75 }) : null;
     const user = [
         `CURRENT PLACE: ${theName(state, here)}`,
         `ENTITY LIST: ${entities.join(' | ')}`,
         `KNOWN FACTS: ${facts.length ? facts.join(' | ') : '(none)'}`,
+        partner && partner !== state.player ? `CHAT PARTNER: ${partner}: ${nameOf(state, partner)}. In the MESSAGE, "you" means ${nameOf(state, partner)}.`
+            : state.character && !partner ? `CHAT PARTNER (not in the ENTITY LIST yet): ${state.character}. If the MESSAGE speaks to them ("you") and they are a character in the story rather than only a narrator, use target "${state.character}".` : '',
         narration ? `PREVIOUS NARRATION (context only): """${narration}"""` : '',
         `MESSAGE: ${userText}`,
         'OUTPUT:',
@@ -181,13 +184,15 @@ export function normalizeParsed(state, raw, { userText = '' } = {}) {
             case 'say': {
                 const tt = text(a.target ?? a.to ?? a.listener);
                 const everyone = !tt || /^(everyone|all|everybody|room|nobody|none|null)$/i.test(tt);
-                const t = everyone ? { id: null, text: '' } : ref(tt, ['person']);
+                // "you" in the player's message is the chat partner, not the player.
+                const listener = /^(you|yourself)$/i.test(tt) && state.character ? state.character : tt;
+                const t = everyone ? { id: null, text: '' } : ref(listener, ['person']);
                 let intent = text(a.intent).toLowerCase();
                 intent = INTENT_SYNONYMS[intent] || intent;
                 if (!SAY_INTENTS.includes(intent)) intent = INTENT_SYNONYMS[rawType] || (SAY_INTENTS.includes(rawType) ? rawType : 'chat');
                 n.target = t.id;
                 n.targetText = t.text;
-                if (!everyone && !t.id) n.target = t.text; // unknown listener: handler reports "not here"
+                // Unknown listener: left as text. On open ground the handler meets them; elsewhere it says they are not here.
                 n.speech = text(a.speech ?? a.words ?? a.text).slice(0, 300);
                 n.intent = intent;
                 n.request = text(a.request) || null;

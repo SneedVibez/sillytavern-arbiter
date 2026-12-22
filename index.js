@@ -105,7 +105,7 @@ async function waitForIdle(timeoutMs = 120000) {
 function initialState() {
     const meta = chatMeta();
     if (!meta?.scenario) return null;
-    return A.createState(meta.scenario, { playerName: meta.playerName || ctx().name1 });
+    return A.createState(meta.scenario, { playerName: meta.playerName || ctx().name1, characterName: ctx().name2 });
 }
 
 function rebuild(upto = Infinity) {
