@@ -1,0 +1,84 @@
+.arbiter-settings .arbiter-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 4px 0;
+}
+
+.arbiter-settings .arbiter-buttons .menu_button {
+    width: auto;
+    flex: 0 1 auto;
+    white-space: nowrap;
+    padding: 3px 10px;
+}
+
+.arbiter-settings .arbiter-row {
+    margin: 4px 0;
+}
+
+.arbiter-settings .arbiter-inline {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.arbiter-settings .arbiter-inline input {
+    width: 5em;
+}
+
+.arbiter-state {
+    font-size: 0.9em;
+    line-height: 1.4;
+}
+
+.arbiter-state .arbiter-summary {
+    margin-bottom: 2px;
+}
+
+.arbiter-state .arbiter-heading {
+    margin-top: 6px;
+    font-weight: bold;
+}
+
+.arbiter-state .arbiter-list {
+    margin: 2px 0;
+    padding-left: 0;
+    list-style: none;
+}
+
+.arbiter-state .arbiter-list li {
+    margin: 3px 0;
+}
+
+.arbiter-state .arbiter-sub {
+    margin-left: 1.2em;
+    opacity: 0.85;
+}
+
+.arbiter-state .arbiter-dice {
+    margin-left: 1.2em;
+    font-size: 0.85em;
+    opacity: 0.65;
+}
+
+.arbiter-state .arbiter-mood {
+    opacity: 0.75;
+}
+
+.arbiter-state .arbiter-failure,
+.arbiter-state .arbiter-impossible,
+.arbiter-state .arbiter-warn {
+    color: var(--warning, #e0a040);
+}
+
+.arbiter-state .arbiter-success,
+.arbiter-state .arbiter-ok {
+    color: var(--active, #6c6);
+}
+
+.arbiter-state .arbiter-log pre,
+.arbiter-pre {
+    white-space: pre-wrap;
+    font-size: 0.85em;
+    text-align: left;
+}

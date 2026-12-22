@@ -1,0 +1,785 @@
+// Arbiter — SillyTavern glue for the rules engine in ./engine.
+//
+// Turn flow:
+//   generate_interceptor (before the main LLM call):
+//     parse the latest user message with a helper LLM -> resolve it with the engine (dice, NPCs,
+//     storylets) -> store the record on the message -> inject the outcome report into the prompt.
+//   MESSAGE_RECEIVED (after the reply):
+//     ask the helper LLM yes/no questions about the reply; on a hard rule break, auto-swipe once
+//     with the broken rule spelled out. Then extract new details and store them on the reply.
+//   The world state is never stored by itself: it is rebuilt by replaying what the messages
+//   still in the chat carry. Delete or swipe a message and its effects go with it.
+
+import * as A from './engine/index.js';
+import keepGate from './scenarios/keep-gate.js';
+
+const MODULE = 'arbiter';
+const INJECT_KEY = 'arbiter_world_report';
+const IN_CHAT = 1;
+
+const DEFAULTS = Object.freeze({
+    enabled: true,
+    helperProfile: '',
+    checkReplies: true,
+    maxRetries: 1,
+    agencyCheck: true,
+    ingest: true,
+    ingestPolicy: 'flag',
+    hideUnwitnessed: false,
+    toasts: true,
+    depth: 0,
+    parseTokens: 700,
+    checkTokens: 250,
+    ingestTokens: 800,
+    quickParse: true,
+});
+
+const runtime = {
+    lastReport: '',
+    pendingFix: null,
+    retries: new Map(),
+    busy: new Set(),
+    log: [],
+};
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+
+const ctx = () => SillyTavern.getContext();
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function settings() {
+    const c = ctx();
+    const s = (c.extensionSettings[MODULE] ||= {});
+    for (const [k, v] of Object.entries(DEFAULTS)) if (s[k] === undefined) s[k] = v;
+    return s;
+}
+
+function chatMeta() {
+    return ctx().chatMetadata?.[MODULE] || null;
+}
+
+function escapeHtml(text) {
+    return String(text ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;' })[ch]);
+}
+
+function note(text, level = 'silent') {
+    runtime.log.push(`${new Date().toLocaleTimeString()} ${text}`);
+    runtime.log = runtime.log.slice(-15);
+    console.log('[Arbiter]', text);
+    if (level === 'error' || (level !== 'silent' && settings().toasts)) {
+        globalThis.toastr?.[level]?.(text, 'Arbiter', { timeOut: level === 'error' ? 8000 : 4000 });
+    }
+}
+
+function lastUserIndex(before) {
+    const chat = ctx().chat;
+    for (let i = Math.min(before, chat.length) - 1; i >= 0; i--) {
+        if (chat[i].is_user && !chat[i].is_system) return i;
+    }
+    return -1;
+}
+
+function narrationBefore(index) {
+    const chat = ctx().chat;
+    for (let i = index - 1; i >= 0; i--) {
+        if (!chat[i].is_user && !chat[i].is_system) return chat[i].mes;
+    }
+    return '';
+}
+
+function turnKey(ui) {
+    const c = ctx();
+    return `${c.getCurrentChatId()}|${ui}|${A.hashString(c.chat[ui]?.mes)}`;
+}
+
+async function waitForIdle(timeoutMs = 120000) {
+    const start = Date.now();
+    while (document.body.dataset.generating === 'true' && Date.now() - start < timeoutMs) await sleep(100);
+    await sleep(50);
+}
+
+// ---------------------------------------------------------------------------------------------
+// World state: initial scenario + the changes stored on the messages still in the chat
+
+function initialState() {
+    const meta = chatMeta();
+    if (!meta?.scenario) return null;
+    return A.createState(meta.scenario, { playerName: meta.playerName || ctx().name1 });
+}
+
+function rebuild(upto = Infinity) {
+    const state = initialState();
+    if (!state) return null;
+    const chat = ctx().chat;
+    for (let i = 0; i < chat.length && i <= upto; i++) {
+        const m = chat[i];
+        if (!m || m.is_system) continue;
+        if (m.is_user) {
+            const ops = m.extra?.arbiter?.record?.ops;
+            if (ops) A.applyOps(state, ops);
+        } else {
+            const ai = m.extra?.arbiter_ai;
+            if (ai?.ingest?.ops && ai.h === A.hashString(m.mes)) A.applyOps(state, ai.ingest.ops);
+        }
+        for (const ops of m.extra?.arbiter_manual || []) A.applyOps(state, ops);
+    }
+    return state;
+}
+
+/** Things the previous reply claimed that the world did not accept; the next report corrects them. */
+function flaggedBefore(ui) {
+    const chat = ctx().chat;
+    const flagged = [];
+    for (let i = ui - 1; i >= 0 && !chat[i].is_user; i--) {
+        const ai = chat[i].extra?.arbiter_ai;
+        if (ai?.ingest?.flagged && ai.h === A.hashString(chat[i].mes)) flagged.push(...ai.ingest.flagged);
+    }
+    return flagged;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Helper LLM calls (parser, checker, detail extractor)
+
+async function callHelper(system, user, maxTokens) {
+    const c = ctx();
+    const s = settings();
+    const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
+    if (s.helperProfile) {
+        const res = await c.ConnectionManagerRequestService.sendRequest(s.helperProfile, messages, maxTokens, {
+            stream: false, extractData: true, includePreset: true, includeInstruct: true,
+        });
+        return typeof res === 'string' ? res : (res?.content ?? '');
+    }
+    return await c.generateRaw({ prompt: messages, responseLength: maxTokens, trimNames: false });
+}
+
+async function parseMessage(state, text, lastNarration) {
+    const s = settings();
+    if (s.quickParse) {
+        // Plain messages ("I go to the inn", "I search the room") are read locally: no helper call, no wait.
+        const quick = A.quickParse(state, text);
+        if (quick) return { ...quick, raw: '(read locally)' };
+    }
+    const prompt = A.buildParsePrompt(state, { userText: text, lastNarration });
+    let raw = '';
+    try {
+        raw = await callHelper(prompt.system, prompt.user, s.parseTokens);
+    } catch (err) {
+        note(`Parser call failed (${err.message}); treating the message as free narration.`, 'warning');
+    }
+    let parsed = A.normalizeParsed(state, raw, { userText: text });
+    if (parsed.parseFailed && raw) {
+        try {
+            raw = await callHelper(prompt.system, `${prompt.user}\n(Reply with the JSON object only.)`, s.parseTokens);
+            parsed = A.normalizeParsed(state, raw, { userText: text });
+        } catch { /* keep the fallback */ }
+    }
+    if (parsed.parseFailed) note('Could not read the message as actions; no rules were applied this turn.', 'warning');
+    parsed.raw = String(raw ?? '').slice(0, 4000);
+    return parsed;
+}
+
+function turnSummary(record) {
+    if (record.ooc) return 'Out-of-character message: nothing happened in the world.';
+    const icons = { success: '✔', failure: '✘', impossible: '⊘', partial: '◐', undecided: '?' };
+    const parts = record.results.filter(r => !r.free).map(r => `${icons[r.status] || '•'} ${r.label}`);
+    for (const re of record.reactions) parts.push(`↳ ${re.text}`);
+    return parts.join('\n') || 'Nothing to resolve.';
+}
+
+/** Parse and resolve the user message at `ui` unless it already has an up-to-date record. */
+async function ensureResolved(ui, { force = false, salt = null } = {}) {
+    const c = ctx();
+    const m = c.chat[ui];
+    const h = A.hashString(m.mes);
+    const existing = m.extra?.arbiter;
+    if (!force && existing?.record && existing.h === h) return existing;
+
+    const before = rebuild(ui - 1);
+    let parsed = force && existing?.h === h ? existing.parsed : null;
+    if (!parsed) parsed = await parseMessage(before, m.mes, narrationBefore(ui));
+    const saltValue = salt ?? existing?.salt ?? 0;
+    const seed = `${c.getCurrentChatId()}|${m.send_date}|${h}|${saltValue}`;
+    const { record } = A.resolveTurn(before, parsed, { seed, narration: narrationBefore(ui) });
+    const data = { v: 1, h, salt: saltValue, seed, parsed, record };
+    m.extra = m.extra || {};
+    m.extra.arbiter = data;
+    note(turnSummary(record), 'info');
+    return data;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Before generation
+
+function inject(report) {
+    const s = settings();
+    runtime.lastReport = report;
+    ctx().setExtensionPrompt(INJECT_KEY, report, IN_CHAT, Number(s.depth) || 0, false, 0);
+}
+
+function hideUnwitnessed(coreChat, state) {
+    const c = ctx();
+    const charId = A.resolveRef(state, c.name2, { kinds: ['person'], minScore: 0.75 });
+    if (!charId || charId === state.player) return;
+    let lastUser = -1;
+    coreChat.forEach((item, i) => { if (item.is_user) lastUser = i; });
+    let witnessed = true;
+    const drop = [];
+    coreChat.forEach((item, i) => {
+        if (item.is_user) {
+            const rec = item.extra?.arbiter?.record;
+            witnessed = !rec || rec.ooc || (rec.witnesses || []).includes(charId) || i === lastUser;
+        }
+        if (!witnessed && i < lastUser) drop.push(i);
+    });
+    for (const i of drop.reverse()) coreChat.splice(i, 1);
+    if (drop.length) note(`Left out ${drop.length} message(s) ${c.name2} did not witness.`);
+}
+
+async function prepareTurn(coreChat, type) {
+    const c = ctx();
+    const s = settings();
+    const chat = c.chat;
+    const ui = lastUserIndex(chat.length);
+    if (ui < 0) return;
+    const replyExists = chat.slice(ui + 1).some(m => !m.is_user && !m.is_system);
+    const redoing = ['swipe', 'regenerate', 'continue'].includes(type);
+    if (replyExists && !redoing) {
+        // The AI is taking another turn with no new player message: describe the world, decide nothing.
+        const state = rebuild();
+        inject(A.buildReport(state, { results: [], reactions: [], storylets: [], arrivals: [] }));
+        return;
+    }
+    const data = await ensureResolved(ui);
+    const state = rebuild(ui);
+    const key = turnKey(ui);
+    const violations = runtime.pendingFix?.key === key ? runtime.pendingFix.violations : [];
+    inject(A.buildReport(state, data.record, { violations, corrections: flaggedBefore(ui) }));
+    if (s.hideUnwitnessed) hideUnwitnessed(coreChat, state);
+}
+
+globalThis.arbiterInterceptor = async function (coreChat, contextSize, abort, type) {
+    const c = ctx();
+    c.setExtensionPrompt(INJECT_KEY, '', IN_CHAT, 0);
+    const s = settings();
+    if (!s.enabled || type === 'quiet' || type === 'impersonate') return;
+    const meta = chatMeta();
+    if (!meta?.scenario || meta.enabled === false) return;
+    try {
+        await prepareTurn(coreChat, type);
+    } catch (err) {
+        console.error('[Arbiter] could not prepare the turn', err);
+        note(`Could not resolve this turn: ${err.message}`, 'error');
+    } finally {
+        renderPanel();
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// After generation
+
+function saveAi(message, ai) {
+    message.extra = message.extra || {};
+    message.extra.arbiter_ai = ai;
+}
+
+async function afterReply(mesId, { allowRetry = true } = {}) {
+    const s = settings();
+    if (!s.enabled || !chatMeta()?.scenario) return;
+    await waitForIdle();
+    const c = ctx();
+    const chatId = c.getCurrentChatId();
+    const m = c.chat[mesId];
+    if (!m || m.is_user || m.is_system) return;
+    const ui = lastUserIndex(mesId);
+    if (ui < 0) return;
+    const turn = c.chat[ui].extra?.arbiter;
+    if (!turn?.record || turn.record.ooc) return;
+    const h = A.hashString(m.mes);
+    const jobKey = `${chatId}|${mesId}|${h}`;
+    if (runtime.busy.has(jobKey)) return;
+    runtime.busy.add(jobKey);
+    renderPanel();
+    try {
+        const state = rebuild(ui);
+        const ai = { ...(m.extra?.arbiter_ai?.h === h ? m.extra.arbiter_ai : {}), h };
+
+        if (s.checkReplies && !ai.check) {
+            const checks = A.buildChecks(state, turn.record, { agency: s.agencyCheck });
+            if (checks.length) {
+                const p = A.buildCheckPrompt(state, turn.record, { reply: m.mes, playerText: c.chat[ui].mes, checks });
+                const raw = await callHelper(p.system, p.user, s.checkTokens);
+                const answers = A.parseCheckAnswers(raw, checks.length);
+                const result = A.evaluateChecks(checks, answers);
+                const key = turnKey(ui);
+                ai.check = {
+                    total: checks.length,
+                    answered: result.answered,
+                    violations: result.violations.map(v => v.q),
+                    warnings: result.warnings.map(v => v.q),
+                    attempt: (runtime.retries.get(key) || 0) + 1,
+                };
+                saveAi(m, ai);
+                if (result.violations.length) {
+                    const tries = runtime.retries.get(key) || 0;
+                    const now = ctx();
+                    const stillLast = now.getCurrentChatId() === chatId && now.chat.length - 1 === mesId
+                        && A.hashString(now.chat[mesId].mes) === h;
+                    if (allowRetry && tries < Number(s.maxRetries) && stillLast) {
+                        runtime.retries.set(key, tries + 1);
+                        runtime.pendingFix = { key, violations: result.violations };
+                        await c.saveChat();
+                        note(`The reply contradicted the rules (${result.violations.length}); regenerating.`, 'warning');
+                        runtime.busy.delete(jobKey);
+                        renderPanel();
+                        await c.swipe.right(null, { source: 'auto_swipe', repeated: true, message: now.chat[mesId] });
+                        return;
+                    }
+                    note(`The reply still breaks ${result.violations.length} rule(s); kept it. Details are in the Arbiter panel.`, 'warning');
+                } else if (result.answered === 0) {
+                    note('The checker gave no usable answers, so this reply was not verified.', 'warning');
+                }
+            }
+        }
+        runtime.pendingFix = null;
+
+        if (s.ingest && !ai.ingest) {
+            const outcomeLines = [...turn.record.results.flatMap(r => r.outcome), ...turn.record.reactions.map(r => r.text)];
+            // Things the engine handed to the narrator this turn (an unsettled chest, a door): the reply's answer is kept.
+            const decide = [...new Set(turn.record.results.flatMap(r => r.decides || []))];
+            const p = A.buildIngestPrompt(state, { reply: m.mes, outcomeLines, decide });
+            const raw = await callHelper(p.system, p.user, s.ingestTokens);
+            const openMove = turn.record.results.some(r => r.open === 'leave' || r.open === 'door');
+            const res = A.applyIngest(state, raw, { policy: s.ingestPolicy, openMove, delegated: decide });
+            ai.ingest = { ops: res.ops, accepted: res.accepted, flagged: res.flagged };
+            saveAi(m, ai);
+            if (res.accepted.length) note(`Learned: ${res.accepted.join('; ')}`);
+            if (res.flagged.length) note(`Not accepted into the world: ${res.flagged.join('; ')}`, 'info');
+        }
+        if (ctx().getCurrentChatId() === chatId) await c.saveChat();
+    } catch (err) {
+        console.error('[Arbiter] post-reply step failed', err);
+        note(`Post-reply step failed: ${err.message}`, 'error');
+    } finally {
+        runtime.busy.delete(jobKey);
+        renderPanel();
+    }
+}
+
+function onMessageReceived(mesId, type) {
+    if (type === 'impersonate' || type === 'quiet') return;
+    setTimeout(() => afterReply(Number(mesId)), 0);
+}
+
+function onMessageSwiped(mesId) {
+    setTimeout(async () => {
+        await waitForIdle();
+        await sleep(400);
+        const m = ctx().chat[Number(mesId)];
+        if (!m || m.is_user) return renderPanel();
+        const ai = m.extra?.arbiter_ai;
+        if (!ai || ai.h !== A.hashString(m.mes)) await afterReply(Number(mesId), { allowRetry: false });
+        renderPanel();
+    }, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scenario management and manual corrections
+
+async function loadScenario(scenario, { confirm = true } = {}) {
+    const c = ctx();
+    if (!c.getCurrentChatId()) {
+        toastr.warning('Open a chat first.', 'Arbiter');
+        return false;
+    }
+    A.createState(scenario, { playerName: c.name1 });
+    const recorded = c.chat.some(m => m.extra?.arbiter || m.extra?.arbiter_ai);
+    if (confirm && recorded) {
+        const ok = await c.callGenericPopup('This chat already has Arbiter turns recorded. Replace its scenario? Recorded turns will be replayed on top of the new one.', c.POPUP_TYPE.CONFIRM);
+        if (!ok) return false;
+    }
+    c.chatMetadata[MODULE] = { scenario: A.clone(scenario), playerName: c.name1, enabled: true };
+    await c.saveMetadata();
+    note(`Scenario "${scenario.title || 'untitled'}" loaded for this chat.`, 'success');
+    renderPanel();
+    return true;
+}
+
+/** An empty open world: just the player, somewhere not yet named. Everything else grows from the story. */
+function blankScenario() {
+    const c = ctx();
+    return {
+        id: 'open-world',
+        title: `${c.name2 || 'Story'} (open world)`,
+        growth: 'open',
+        player: 'player',
+        qualities: { tension: 10 },
+        places: { start: { name: 'opening scene', desc: '', origin: 'grown', unnamed: true, exits: [] } },
+        people: {
+            player: {
+                name: '{{user}}', aliases: ['me', 'myself'], at: 'start', hp: 10,
+                skills: { deception: 1, persuasion: 1, intimidation: 1, stealth: 1, thievery: 1, perception: 1, combat: 1, athletics: 1 },
+            },
+        },
+        items: {}, facts: {}, storylets: [],
+    };
+}
+
+/** Read the latest narration (usually the greeting) into the world: where we are, who is here, what exists. */
+async function seedFromLastReply() {
+    const c = ctx();
+    let idx = -1;
+    for (let i = c.chat.length - 1; i >= 0; i--) if (!c.chat[i].is_user && !c.chat[i].is_system) { idx = i; break; }
+    if (idx < 0) return;
+    const state = rebuild();
+    const p = A.buildIngestPrompt(state, { reply: c.chat[idx].mes });
+    note('Reading the opening scene into the world…', 'info');
+    const raw = await callHelper(p.system, p.user, settings().ingestTokens);
+    // The opening establishes the starting situation, so accept it as given (including what the player carries).
+    const res = A.applyIngest(state, raw, { policy: 'accept', openMove: false });
+    const m = c.chat[idx];
+    m.extra = m.extra || {};
+    (m.extra.arbiter_manual ||= []).push(res.ops);
+    await c.saveChat();
+    note(res.accepted.length ? `From the opening: ${res.accepted.join('; ')}` : 'Nothing concrete found in the opening scene.', 'success');
+    renderPanel();
+}
+
+async function startOpenWorld() {
+    if (await loadScenario(blankScenario())) {
+        try {
+            await seedFromLastReply();
+        } catch (err) {
+            note(`Could not read the opening scene: ${err.message}`, 'warning');
+        }
+    }
+}
+
+async function editScenario() {
+    const c = ctx();
+    const current = chatMeta()?.scenario ?? keepGate;
+    const text = await c.callGenericPopup(
+        '<h3>Scenario JSON</h3><div>Places, doors, people, items, facts and storylets. See the README for the format.</div>',
+        c.POPUP_TYPE.INPUT, JSON.stringify(current, null, 2), { rows: 24, wide: true, large: true, okButton: 'Save' });
+    if (!text) return;
+    let scenario;
+    try {
+        scenario = JSON.parse(text);
+        A.createState(scenario, { playerName: c.name1 });
+    } catch (err) {
+        toastr.error(`That scenario does not load: ${err.message}`, 'Arbiter');
+        return;
+    }
+    await loadScenario(scenario, { confirm: false });
+}
+
+async function removeScenario() {
+    const c = ctx();
+    if (!chatMeta()) return;
+    const ok = await c.callGenericPopup('Remove Arbiter from this chat? Recorded turns stay on the messages but nothing is injected any more.', c.POPUP_TYPE.CONFIRM);
+    if (!ok) return;
+    delete c.chatMetadata[MODULE];
+    c.setExtensionPrompt(INJECT_KEY, '', IN_CHAT, 0);
+    await c.saveMetadata();
+    renderPanel();
+}
+
+async function addManualOps(ops, description) {
+    const c = ctx();
+    const last = c.chat[c.chat.length - 1];
+    if (!last) throw new Error('The chat is empty.');
+    last.extra = last.extra || {};
+    (last.extra.arbiter_manual ||= []).push(ops);
+    await c.saveChat();
+    note(description, 'success');
+    renderPanel();
+}
+
+async function manualMove(who, to) {
+    const state = rebuild();
+    if (!state) throw new Error('No scenario in this chat.');
+    const whoId = A.resolveRef(state, who, { includeHidden: true });
+    const toId = A.resolveRef(state, to, { kinds: ['place', 'person', 'item'] });
+    if (!whoId || !toId) throw new Error(`Could not find ${!whoId ? who : to}.`);
+    const after = A.clone(state);
+    after.entities[whoId].parent = toId;
+    if (after.entities[whoId].kind === 'item') after.entities[whoId].hidden = false;
+    await addManualOps(A.diffState(state, after), `Moved ${state.entities[whoId].name} to ${state.entities[toId].name}.`);
+}
+
+async function rerollLastTurn() {
+    const c = ctx();
+    const ui = lastUserIndex(c.chat.length);
+    if (ui < 0 || !c.chat[ui].extra?.arbiter) throw new Error('There is no resolved turn to re-roll.');
+    const salt = (c.chat[ui].extra.arbiter.salt || 0) + 1;
+    await ensureResolved(ui, { force: true, salt });
+    await c.saveChat();
+    renderPanel();
+    note('Dice re-rolled for the last turn. Swipe or regenerate the reply to narrate the new outcome.', 'info');
+}
+
+// ---------------------------------------------------------------------------------------------
+// Panel
+
+function rollText(roll) {
+    if (!roll) return '';
+    const vs = roll.dc !== undefined ? ` vs DC ${roll.dc}` : '';
+    return `${roll.skill} ${roll.die}${roll.mod >= 0 ? '+' : ''}${roll.mod}=${roll.total}${vs}`;
+}
+
+function resultLine(state, r) {
+    const icons = { success: '✔', failure: '✘', impossible: '⊘', partial: '◐', undecided: '?' };
+    const icon = r.free ? '•' : icons[r.status] || '•';
+    const rolls = [];
+    for (let i = 0; i < (r.rolls || []).length; i++) {
+        const a = r.rolls[i];
+        const b = r.rolls[i + 1];
+        if (a.dc === undefined && b && b.who !== a.who) {
+            rolls.push(`${rollText(a)} vs ${A.nameOf(state, b.who)} ${rollText(b)}`);
+            i++;
+        } else rolls.push(rollText(a));
+    }
+    return `<li class="arbiter-${escapeHtml(r.free ? 'free' : r.status)}">${icon} ${escapeHtml(r.label)}${r.free ? '' : `<div class="arbiter-sub">${escapeHtml(A.fixCaps(r.outcome.join(' ')))}</div>`}${rolls.length ? `<div class="arbiter-dice">🎲 ${escapeHtml(rolls.join(' · '))}</div>` : ''}</li>`;
+}
+
+function renderPanel() {
+    const el = document.getElementById('arbiter_state');
+    const status = document.getElementById('arbiter_chat_status');
+    if (!el || !status) return;
+    const meta = chatMeta();
+    if (!meta?.scenario) {
+        status.textContent = 'No scenario in this chat.';
+        el.innerHTML = '<i>Load a scenario to start tracking this chat.</i>';
+        return;
+    }
+    status.textContent = `${meta.scenario.title || 'Untitled scenario'}${meta.enabled === false ? ' (paused)' : ''}`;
+    let state;
+    try {
+        state = rebuild();
+    } catch (err) {
+        el.textContent = `Could not rebuild the world: ${err.message}`;
+        return;
+    }
+    const c = ctx();
+    const P = state.entities[state.player];
+    const here = A.placeOf(state, state.player);
+    const people = A.peopleAt(state, here, { includeDown: true }).filter(id => id !== state.player).map(id => {
+        const p = state.entities[id];
+        const mood = A.moodWords(state, p, state.player);
+        return `${escapeHtml(p.name)}${mood ? ` <span class="arbiter-mood">(${escapeHtml(mood)})</span>` : ''}`;
+    });
+    const carried = A.inventory(state, state.player).map(id => escapeHtml(state.entities[id].name));
+    const pending = state.pending.map(p => `${escapeHtml(A.nameOf(state, p.who))} arriving next turn`);
+    const html = [];
+    html.push(`<div class="arbiter-summary">📍 <b>${escapeHtml(A.nameOf(state, here))}</b> · turn ${state.turn} · tension ${state.qualities.tension ?? 0}${state.qualities.alarm ? ` · alarm ${state.qualities.alarm}` : ''}</div>`);
+    html.push(`<div>🧍 ${escapeHtml(P.name)}: ${P.status === 'down' ? 'unconscious' : `${P.hp}/${P.maxHp} hp`} · carries ${carried.length ? carried.join(', ') : 'nothing'}</div>`);
+    html.push(`<div>👥 ${people.length ? people.join('; ') : 'nobody else here'}</div>`);
+    if (pending.length) html.push(`<div>⏳ ${pending.join('; ')}</div>`);
+    const places = Object.values(state.entities).filter(e => e.kind === 'place' && !e.offstage)
+        .map(e => (e.id === here ? `<b>${escapeHtml(e.name)}</b>` : escapeHtml(e.name)));
+    const factCount = Object.keys(state.facts).length;
+    html.push(`<div>🗺 ${places.join(' · ')}${factCount ? ` · ${factCount} fact${factCount === 1 ? '' : 's'}` : ''}${state.growth === 'closed' ? ' (closed world)' : ''}</div>`);
+
+    const ui = lastUserIndex(c.chat.length);
+    const turn = ui >= 0 ? c.chat[ui].extra?.arbiter : null;
+    if (turn?.record) {
+        const stale = turn.h !== A.hashString(c.chat[ui].mes);
+        html.push(`<div class="arbiter-heading">Last turn${stale ? ' <span class="arbiter-warn">(message edited: re-resolved on next generation)</span>' : ''}</div>`);
+        if (turn.parsed?.parseFailed) html.push('<div class="arbiter-warn">The parser could not read this message; no rules applied.</div>');
+        html.push('<ul class="arbiter-list">');
+        for (const a of turn.record.arrivals || []) html.push(`<li>⇢ ${escapeHtml(A.fixCaps(a.text))}</li>`);
+        for (const r of turn.record.results || []) html.push(resultLine(state, r));
+        for (const re of turn.record.reactions || []) html.push(`<li>↳ ${escapeHtml(A.fixCaps(re.text))}<div class="arbiter-dice">considered: ${escapeHtml((re.considered || []).join(', '))}</div></li>`);
+        for (const st of turn.record.storylets || []) html.push(`<li>✦ ${escapeHtml(st.directive)}</li>`);
+        html.push('</ul>');
+
+        const reply = c.chat.slice(ui + 1).find(m => !m.is_user && !m.is_system);
+        const ai = reply?.extra?.arbiter_ai;
+        const busy = [...runtime.busy].some(k => k.startsWith(`${c.getCurrentChatId()}|`));
+        if (busy) html.push('<div class="arbiter-heading">Reply</div><div>⏳ checking…</div>');
+        else if (reply && ai && ai.h === A.hashString(reply.mes)) {
+            html.push('<div class="arbiter-heading">Reply</div>');
+            if (ai.check) {
+                const ok = ai.check.violations.length === 0;
+                html.push(`<div class="${ok ? 'arbiter-ok' : 'arbiter-warn'}">${ok ? '✔' : '✘'} ${ai.check.total - ai.check.violations.length}/${ai.check.total} checks passed (attempt ${ai.check.attempt})</div>`);
+                for (const v of ai.check.violations) html.push(`<div class="arbiter-sub arbiter-warn">✘ ${escapeHtml(v)}</div>`);
+                for (const w of ai.check.warnings) html.push(`<div class="arbiter-sub">⚠ ${escapeHtml(w)}</div>`);
+            }
+            if (ai.ingest) {
+                if (ai.ingest.accepted.length) html.push(`<div class="arbiter-sub">＋ ${escapeHtml(A.fixCaps(ai.ingest.accepted.join('; ')))}</div>`);
+                if (ai.ingest.flagged.length) html.push(`<div class="arbiter-sub arbiter-warn">⚑ not accepted: ${escapeHtml(ai.ingest.flagged.join('; '))}</div>`);
+            }
+        }
+    }
+    if (runtime.log.length) {
+        html.push(`<details class="arbiter-log"><summary>Activity</summary><pre>${escapeHtml(runtime.log.slice().reverse().join('\n'))}</pre></details>`);
+    }
+    el.innerHTML = html.join('');
+}
+
+async function showText(title, text) {
+    const c = ctx();
+    await c.callGenericPopup(`<h3>${escapeHtml(title)}</h3><pre class="arbiter-pre">${escapeHtml(text)}</pre>`, c.POPUP_TYPE.TEXT, '', { wide: true, large: true, allowVerticalScrolling: true });
+}
+
+function lastTurnDetails() {
+    const c = ctx();
+    const ui = lastUserIndex(c.chat.length);
+    const turn = ui >= 0 ? c.chat[ui].extra?.arbiter : null;
+    if (!turn) return 'No resolved turn yet.';
+    const { ops, ...record } = turn.record;
+    return JSON.stringify({ parsed: turn.parsed, record, changes: ops }, null, 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings UI
+
+function profileOptions() {
+    const c = ctx();
+    let profiles = [];
+    try {
+        profiles = c.ConnectionManagerRequestService.getSupportedProfiles();
+    } catch { /* connection manager disabled */ }
+    const s = settings();
+    return [`<option value="">Same as the main connection</option>`,
+        ...profiles.map(p => `<option value="${escapeHtml(p.id)}" ${p.id === s.helperProfile ? 'selected' : ''}>${escapeHtml(p.name)}</option>`)].join('');
+}
+
+function settingsHtml() {
+    return `
+<div id="arbiter_settings" class="arbiter-settings">
+  <div class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+      <b>Arbiter (rules engine)</b>
+      <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+    <div class="inline-drawer-content">
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_enabled"> Enabled</label>
+      <div class="arbiter-row">This chat: <b id="arbiter_chat_status">No scenario in this chat.</b></div>
+      <div class="arbiter-buttons">
+        <div class="menu_button" id="arbiter_open_world" title="No preparation: the world is built from the story as it goes">Start open world</div>
+        <div class="menu_button" id="arbiter_load_demo">Load demo: The Keep Gate</div>
+        <div class="menu_button" id="arbiter_edit">Edit scenario</div>
+        <div class="menu_button" id="arbiter_remove">Remove</div>
+      </div>
+      <hr>
+      <div id="arbiter_state" class="arbiter-state"></div>
+      <div class="arbiter-buttons">
+        <div class="menu_button" id="arbiter_show_report">Injected report</div>
+        <div class="menu_button" id="arbiter_show_turn">Turn data</div>
+        <div class="menu_button" id="arbiter_reroll">Re-roll dice</div>
+      </div>
+      <hr>
+      <label for="arbiter_profile">Helper model for parsing and checking</label>
+      <select id="arbiter_profile" class="text_pole"></select>
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_check"> Check replies; regenerate when they break the rules</label>
+      <label class="arbiter-inline">Automatic regenerations per turn <input type="number" id="arbiter_retries" class="text_pole" min="0" max="3" step="1"></label>
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_agency"> Count writing the user's character's words or actions as a rule break</label>
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_ingest"> Learn new details from replies</label>
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_quick"> Read simple messages locally (no parser call for "I go to the inn")</label>
+      <label for="arbiter_policy">When a reply changes the stakes (items gained, doors unlocked)</label>
+      <select id="arbiter_policy" class="text_pole">
+        <option value="flag">Don't accept it; correct it next turn</option>
+        <option value="accept">Accept it into the world</option>
+      </select>
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_hide"> Character mode: leave out messages this character did not witness</label>
+      <label class="checkbox_label"><input type="checkbox" id="arbiter_toasts"> Show turn results as notifications</label>
+    </div>
+  </div>
+</div>`;
+}
+
+function bindSettings() {
+    const s = settings();
+    const save = () => ctx().saveSettingsDebounced();
+    const bindCheck = (id, key) => $(id).prop('checked', !!s[key]).on('change', function () { s[key] = !!this.checked; save(); renderPanel(); });
+    bindCheck('#arbiter_enabled', 'enabled');
+    bindCheck('#arbiter_check', 'checkReplies');
+    bindCheck('#arbiter_agency', 'agencyCheck');
+    bindCheck('#arbiter_ingest', 'ingest');
+    bindCheck('#arbiter_quick', 'quickParse');
+    bindCheck('#arbiter_hide', 'hideUnwitnessed');
+    bindCheck('#arbiter_toasts', 'toasts');
+    $('#arbiter_retries').val(s.maxRetries).on('input', function () { s.maxRetries = Math.max(0, Math.min(3, Number(this.value) || 0)); save(); });
+    $('#arbiter_policy').val(s.ingestPolicy).on('change', function () { s.ingestPolicy = this.value; save(); });
+    $('#arbiter_profile').html(profileOptions()).on('change', function () { s.helperProfile = this.value; save(); });
+    $('#arbiter_load_demo').on('click', () => loadScenario(keepGate));
+    $('#arbiter_open_world').on('click', () => startOpenWorld());
+    $('#arbiter_edit').on('click', () => editScenario());
+    $('#arbiter_remove').on('click', () => removeScenario());
+    $('#arbiter_show_report').on('click', () => showText('Last injected report', runtime.lastReport || 'Nothing injected yet.'));
+    $('#arbiter_show_turn').on('click', () => showText('Last turn data', lastTurnDetails()));
+    $('#arbiter_reroll').on('click', () => rerollLastTurn().catch(err => toastr.error(err.message, 'Arbiter')));
+}
+
+function registerCommands() {
+    const c = ctx();
+    const { SlashCommandParser, SlashCommand, SlashCommandNamedArgument, ARGUMENT_TYPE } = c;
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'arbiter',
+        callback: async () => {
+            const state = rebuild();
+            if (!state) {
+                toastr.warning('No scenario in this chat.', 'Arbiter');
+                return '';
+            }
+            await showText('World state', A.describeScene(state));
+            return '';
+        },
+        helpString: 'Show the Arbiter world state for this chat.',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'arbiter-report',
+        callback: async () => { await showText('Last injected report', runtime.lastReport || 'Nothing injected yet.'); return runtime.lastReport; },
+        helpString: 'Show the report Arbiter injected into the last prompt.',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'arbiter-reroll',
+        callback: async () => { await rerollLastTurn(); return ''; },
+        helpString: 'Re-roll the dice for the latest turn (keeps the parsed actions). Swipe afterwards to narrate the new outcome.',
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'arbiter-move',
+        callback: async (args) => { await manualMove(args.who, args.to); return ''; },
+        namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({ name: 'who', description: 'person or item', typeList: [ARGUMENT_TYPE.STRING], isRequired: true }),
+            SlashCommandNamedArgument.fromProps({ name: 'to', description: 'place, person (to carry it) or container', typeList: [ARGUMENT_TYPE.STRING], isRequired: true }),
+        ],
+        helpString: 'Correct the world by hand, e.g. <code>/arbiter-move who=guard to=keep</code> or <code>/arbiter-move who=dagger to=player</code>. Stored on the last message, so deleting that message undoes it.',
+    }));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start-up
+
+jQuery(async () => {
+    settings();
+    $('#extensions_settings2').append(settingsHtml());
+    bindSettings();
+    try {
+        registerCommands();
+    } catch (err) {
+        console.warn('[Arbiter] slash commands unavailable', err);
+    }
+    const { eventSource, eventTypes } = ctx();
+    eventSource.on(eventTypes.MESSAGE_RECEIVED, onMessageReceived);
+    eventSource.on(eventTypes.MESSAGE_SWIPED, onMessageSwiped);
+    eventSource.on(eventTypes.CHAT_CHANGED, () => {
+        runtime.pendingFix = null;
+        runtime.retries.clear();
+        runtime.lastReport = '';
+        ctx().setExtensionPrompt(INJECT_KEY, '', IN_CHAT, 0);
+        renderPanel();
+    });
+    for (const ev of [eventTypes.MESSAGE_DELETED, eventTypes.MESSAGE_EDITED, eventTypes.MESSAGE_UPDATED, eventTypes.MESSAGE_SWIPE_DELETED]) {
+        if (ev) eventSource.on(ev, () => renderPanel());
+    }
+    for (const ev of [eventTypes.CONNECTION_PROFILE_CREATED, eventTypes.CONNECTION_PROFILE_DELETED, eventTypes.CONNECTION_PROFILE_UPDATED]) {
+        if (ev) eventSource.on(ev, () => $('#arbiter_profile').html(profileOptions()));
+    }
+    renderPanel();
+    // For debugging from the browser console: Arbiter.world() is the current world state.
+    globalThis.Arbiter = { world: () => rebuild(), runtime, engine: A };
+    console.log('[Arbiter] ready');
+});

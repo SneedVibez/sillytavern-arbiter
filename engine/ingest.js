@@ -1,0 +1,356 @@
+// Step 4 of a turn (after the reply is shown): the narrator will have invented details.
+// Harmless ones (a scar, a new bystander, scenery) are accepted into the world so they stay
+// consistent later. Ones that change the stakes (the player gaining an item, a door unlocking)
+// are flagged instead, and the next turn's report quietly corrects them.
+
+import { clone, extractJson, normalizeName, tokens } from './util.js';
+import { diffState } from './diff.js';
+import {
+    addBelief, article, holderOf, makeItem, makePerson, makePlace, nameOf, placeOf, resolveRef, peopleAt, visibleItemsAt, inventory,
+    CONTAINER_WORDS, makeDoor, makeUndecidedContainer, doorsAt,
+} from './world.js';
+
+export const INGEST_SYSTEM_PROMPT = `You extract NEW concrete facts from a roleplay narration for a game engine. Compare the narration with the KNOWN WORLD list and report only what is new.
+Report only things the narration states as actually existing or happening now: not plans, not claims made in dialogue, not metaphors, not guesses.
+Return JSON only, in this shape (use empty lists when there is nothing):
+{"scene":{"place":"<the name of the place where the narration ends>","description":"<one short line, only if the place is new or unnamed>"},
+ "new_places":[{"name":"","description":"","connected_to":"<place id, or here>","door":"<name of a door or gate on the way there, or null>"}],
+ "new_people":[{"name":"","description":"","where":"here","same_as":"<id of a KNOWN WORLD person, if this is them under a new name>"}],
+ "new_items":[{"name":"","description":"","where":"here","held_by":null,"container":false,"in":"<id of the container it is inside, or null>"}],
+ "notable":[{"what":"<id or name>","purpose":"<one short line: what it is in the story, or nothing special>","locked":null,"contents":null,"opens":null}],
+ "facts":[{"text":"<a lasting truth as a plain sentence>","known_by":["<person id>"],"secret":false}],
+ "details":[{"about":"<entity id>","detail":"<a short lasting physical detail, e.g. has a scar across his cheek>"}],
+ "changes":[{"kind":"moved|gained|lost|opened|unlocked|injured|other","who":"<entity id>","what":"<item or door id or name>","to":"<place id>","text":"<short description>"}]}
+new_places: places the narration says exist and can be reached (a tavern down the road, a stair to the cellar), not ones only mentioned in passing.
+facts: lasting truths the narration establishes about the world, its people or their history (the bridge is out; the innkeeper is the mayor's brother). A character's words count only when the narration treats them as true. "secret": true if only some characters know it; list them in known_by.
+container: true for anything that can be opened and hold things (a chest, a box, a wardrobe).
+notable: decide, as a fair game master would, what certain things are, before anyone touches them. Only for: doors, containers, named people, and items the narration singles out as a point of interest (described closely, glinting, lingered on). Never for furniture, scenery or passing objects.
+- purpose: what it is in the story, including things the characters don't know (a trap, a curse, a hidden loyalty). "nothing special" is a good and common answer: most chests hold old blankets and most strangers are just strangers. Make something significant only if the narration hints at it.
+- locked: true or false, for doors and containers. contents: for containers, a short list of what is inside ([] if empty).
+- opens: for a key, the id of the door or container it opens (see LOCKS), if any.
+- Under DECIDE NOW the narration was asked to settle these: report exactly what it said (whether it was locked, what was inside), in notable.
+At most 4 notable, 5 details and 3 facts. Do not repeat anything the KNOWN WORLD already says. Do not report changes listed under ENGINE OUTCOME; those are already applied.`;
+
+function boxState(e) {
+    const l = e.kind === 'door' ? e : e.container;
+    if (!l) return '';
+    if (e.kind === 'door' ? e.undecided : l.undecided) return `, ${l.open ? 'open' : 'closed'}, lock undecided`;
+    return `, ${l.open ? 'open' : 'closed'}${l.locked ? ', locked' : ''}${e.container?.contentsDecided === false ? ', contents undecided' : ''}`;
+}
+
+export function buildIngestPrompt(state, { reply, outcomeLines = [], decide = [] }) {
+    const here = placeOf(state, state.player);
+    const people = peopleAt(state, here, { includeDown: true }).map(id => {
+        const p = state.entities[id];
+        return `${id}: ${p.name} [person${p.notes?.length ? `; ${p.notes.join('; ')}` : ''}]`;
+    });
+    const items = [...visibleItemsAt(state, here), ...inventory(state, state.player)].map(id => {
+        const e = state.entities[id];
+        return `${id}: ${e.name} [${e.container ? 'container' : 'item'}${holderOf(state, id) ? `, held by ${nameOf(state, holderOf(state, id))}` : ''}${boxState(e)}]`;
+    });
+    const places = Object.values(state.entities).filter(e => e.kind === 'place' && !e.offstage).map(e => `${e.id}: ${e.name} [place${e.id === here ? ', here' : ''}]`);
+    const doors = Object.values(state.entities).filter(e => e.kind === 'door' && e.between.includes(here))
+        .map(e => `${e.id}: ${e.name} [door${boxState(e)}]`);
+    const facts = Object.values(state.facts).map(f => `"${f.text}"`);
+    // Locked or lockable things anywhere, so a key found here can be tied to a lock somewhere else.
+    const locks = Object.values(state.entities).filter(e => (e.kind === 'door' || e.container) && !e.hidden && !e.key && !e.container?.key
+        && (e.kind === 'door' ? e.locked || e.undecided : e.container.locked || e.container.undecided)
+        && (e.kind !== 'door' || !e.between.includes(here)) && placeOf(state, e.id) !== here)
+        .slice(0, 8).map(e => `${e.id}: ${e.name}${e.kind === 'door' ? ' [door]' : ` [container, in ${nameOf(state, placeOf(state, e.id))}]`}`);
+    const user = [
+        `KNOWN WORLD: ${[...places, ...people, ...doors, ...items].join(' | ')}`,
+        facts.length ? `KNOWN FACTS: ${facts.join(' | ')}` : '',
+        locks.length ? `LOCKS ELSEWHERE: ${locks.join(' | ')}` : '',
+        outcomeLines.length ? `ENGINE OUTCOME (already applied): ${outcomeLines.join(' ')}` : '',
+        decide.length ? `DECIDE NOW (the narration settles these; report them in notable): ${decide.filter(id => state.entities[id]).map(id => {
+            const e = state.entities[id];
+            const q = [e.kind === 'door' ? (e.undecided ? 'is it locked' : '') : (e.container?.undecided ? 'is it locked' : ''),
+                e.container?.contentsDecided === false ? 'what is inside' : ''].filter(Boolean).join('; ');
+            return `${id}: ${e.name} (${q || 'what it is'})`;
+        }).join(' | ')}` : '',
+        `NARRATION: """${reply}"""`,
+        'JSON:',
+    ].filter(Boolean).join('\n');
+    return { system: INGEST_SYSTEM_PROMPT, user };
+}
+
+/**
+ * Is this "new" person someone already known, now named? Either the extractor says so (same_as), or its
+ * description names an unnamed known person ("the pedlar") who is in the same place.
+ */
+function sameAs(s, p) {
+    const byId = p.same_as ? resolveRef(s, p.same_as, { kinds: ['person'], minScore: 0.75 }) : null;
+    if (byId && byId !== s.player) return byId;
+    if (resolveRef(s, p.name, { kinds: ['person'], minScore: 0.5 })) return null;
+    const desc = ` ${normalizeName(p.description || '')} `;
+    const here = placeOf(s, s.player);
+    const unnamed = Object.values(s.entities).filter(e => e.kind === 'person' && e.id !== s.player && /^the\s/i.test(e.name)
+        && desc.includes(` ${normalizeName(e.name)} `));
+    // Prefer someone in the scene; otherwise only an unambiguous match anywhere.
+    const nearby = unnamed.filter(e => placeOf(s, e.id) === here);
+    if (nearby.length === 1) return nearby[0].id;
+    return !nearby.length && unnamed.length === 1 ? unnamed[0].id : null;
+}
+
+function cleanName(text) {
+    return String(text).trim().replace(/^(the|a|an)\s+/i, '').replace(/[.!?]+$/, '').slice(0, 60);
+}
+
+function addNote(entity, detail) {
+    entity.notes = entity.notes || [];
+    const n = normalizeName(detail);
+    if (!n || entity.notes.some(x => normalizeName(x) === n)) return false;
+    entity.notes.push(String(detail).trim().slice(0, 120));
+    if (entity.notes.length > 5) entity.notes = entity.notes.slice(-5);
+    return true;
+}
+
+/**
+ * Apply extracted details according to policy.
+ * @param {object} state current world (not modified)
+ * @param {object|string} extracted parsed JSON or raw LLM text
+ * @param {{policy?: 'flag'|'accept', openMove?: boolean, delegated?: string[]}} [opts] flag: stakes-changing claims are not
+ *   applied, only reported. delegated: things the engine asked the narrator to settle this turn; what the reply says is accepted.
+ * @returns {{ops: object[], accepted: string[], flagged: string[], state: object}}
+ */
+export function applyIngest(state, extracted, { policy = 'flag', openMove = false, delegated = [] } = {}) {
+    const data = extractJson(extracted) || {};
+    const s = clone(state);
+    const accepted = [];
+    const flagged = [];
+    const here = placeOf(s, s.player);
+    const player = s.entities[s.player];
+    const placeRef = where => {
+        const id = where && !/^here$/i.test(String(where)) ? resolveRef(s, where, { kinds: ['place'] }) : null;
+        return id || placeOf(s, s.player);
+    };
+
+    const open = s.growth !== 'closed';
+    const list = v => (Array.isArray(v) ? v : []);
+    const decided = new Set(list(delegated).filter(id => s.entities[id]));
+
+    // Where the scene ends: names an unnamed opening, or settles where an open-ended move ("I leave") went.
+    const scene = data.scene && typeof data.scene === 'object' ? data.scene : null;
+    if (scene?.place) {
+        const sceneName = cleanName(scene.place);
+        const known = resolveRef(s, scene.place, { kinds: ['place'], minScore: 0.7 });
+        const place = s.entities[here];
+        if (known && known !== here) {
+            if (openMove || policy === 'accept') {
+                player.parent = known;
+                accepted.push(`${player.name} is now in ${nameOf(s, known)}`);
+                for (const d of doorsAt(s, here).map(id => s.entities[id])) {
+                    if (decided.has(d.id) && d.between.includes(known)) Object.assign(d, { open: true, locked: false, undecided: false });
+                }
+            } else {
+                flagged.push(`${player.name} is shown in ${nameOf(s, known)}, but is still in ${nameOf(s, here)}`);
+            }
+        } else if (!known && open && place?.unnamed) {
+            place.aliases = [...new Set([...(place.aliases || []), place.name])];
+            place.name = sceneName;
+            place.proper = !/^(the|a|an)\s/i.test(String(scene.place).trim()) && /^[A-Z]/.test(String(scene.place).trim());
+            place.unnamed = false;
+            if (!place.desc && scene.description) place.desc = String(scene.description).slice(0, 200);
+            accepted.push(`This place is ${sceneName}`);
+        } else if (!known && open && openMove) {
+            const id = makePlace(s, { name: scene.place, from: here, desc: String(scene.description || '').slice(0, 200) });
+            player.parent = id;
+            accepted.push(`New place: ${sceneName}; ${player.name} is now there`);
+        } else if (known === here && place && !place.desc && scene.description) {
+            place.desc = String(scene.description).slice(0, 200);
+        }
+    }
+    // Places the narration says exist: added to the map, reachable from where they were mentioned.
+    if (open) {
+        for (const pl of list(data.new_places).slice(0, 3)) {
+            if (!pl?.name || resolveRef(s, pl.name, { kinds: ['place'], minScore: 0.75 })) continue;
+            const from = placeRef(pl.connected_to);
+            const id = makePlace(s, { name: pl.name, from, desc: String(pl.description || '').slice(0, 200) });
+            accepted.push(`New place: ${s.entities[id].name} (reached from ${nameOf(s, from)})`);
+            const doorName = typeof pl.door === 'string' ? pl.door.trim() : '';
+            if (doorName && !/^(none|null|no|n\/a)$/i.test(doorName)) {
+                const d = makeDoor(s, { name: doorName, between: [from, id] });
+                accepted.push(`New door: ${s.entities[d].name}`);
+            }
+        }
+    }
+
+    const sceneHere = placeOf(s, s.player);
+
+    for (const d of list(data.details).slice(0, 5)) {
+        const id = resolveRef(s, d?.about, { near: s.player });
+        if (!id || !d.detail) continue;
+        if (addNote(s.entities[id], d.detail)) accepted.push(`${s.entities[id].name}: ${d.detail}`);
+    }
+
+    for (const p of Array.isArray(data.new_people) ? data.new_people : []) {
+        if (!p?.name) continue;
+        const named = sameAs(s, p);
+        if (named) {
+            // "the pedlar" turns out to be Tobin: one person, now with a name.
+            const e = s.entities[named];
+            e.aliases = [...new Set([...(e.aliases || []), e.name])];
+            accepted.push(`${e.name} is ${String(p.name).trim()}`);
+            e.name = String(p.name).trim();
+            continue;
+        }
+        const match = resolveRef(s, p.name, { kinds: ['person'], minScore: 0.5 });
+        if (match) {
+            const e = s.entities[match];
+            if (normalizeName(e.name) !== normalizeName(p.name)) {
+                const oldTokens = tokens(e.name);
+                const newTokens = new Set(tokens(p.name));
+                if (oldTokens.every(t => newTokens.has(t))) {
+                    // "Sergeant" -> "Sergeant Brann": the narrator gave them a fuller name. Keep it.
+                    e.aliases = [...new Set([...(e.aliases || []), e.name])];
+                    accepted.push(`${e.name} is now called ${p.name}`);
+                    e.name = String(p.name).trim();
+                } else if (!(e.aliases || []).some(a => normalizeName(a) === normalizeName(p.name))) {
+                    e.aliases = [...(e.aliases || []), String(p.name).trim()];
+                }
+            }
+            if (p.description) addNote(e, p.description);
+            continue;
+        }
+        const id = makePerson(s, { name: p.name, parent: placeRef(p.where), desc: p.description || '' });
+        accepted.push(`New character: ${s.entities[id].name}`);
+    }
+
+    for (const it of Array.isArray(data.new_items) ? data.new_items : []) {
+        if (!it?.name) continue;
+        const existing = resolveRef(s, it.name, { kinds: ['item'], near: s.player, includeHidden: true, minScore: 0.75 });
+        if (existing) continue;
+        const holder = it.held_by ? resolveRef(s, it.held_by, { kinds: ['person'] }) : null;
+        if (holder === s.player && policy !== 'accept') {
+            flagged.push(`${player.name} suddenly has ${article(it.name)}`);
+            continue;
+        }
+        const box = it.in ? resolveRef(s, it.in, { kinds: ['item'], near: s.player, includeHidden: true, minScore: 0.6 }) : null;
+        const inside = box && s.entities[box].container ? box : null;
+        makeItem(s, {
+            name: cleanName(it.name), parent: inside || holder || placeRef(it.where), desc: it.description || '', origin: 'narrator',
+            container: it.container === true || CONTAINER_WORDS.test(it.name),
+        });
+        accepted.push(`New item: ${cleanName(it.name)}${holder ? ` (held by ${nameOf(s, holder)})` : inside ? ` (in ${nameOf(s, inside)})` : ''}`);
+    }
+
+    applyNotable(s, list(data.notable), decided, accepted);
+
+    for (const c of Array.isArray(data.changes) ? data.changes : []) {
+        if (!c) continue;
+        const who = resolveRef(s, c.who, { near: s.player });
+        const what = c.what ? resolveRef(s, c.what, { near: s.player, includeHidden: true }) : null;
+        const to = c.to ? resolveRef(s, c.to, { kinds: ['place'] }) : null;
+        const desc = c.text || `${c.kind} ${c.what || ''}`.trim();
+        let consistent = false;
+        let apply = null;
+        switch (c.kind) {
+            case 'moved':
+                consistent = !!who && !!to && placeOf(s, who) === to;
+                if (who && to && s.entities[who].kind === 'person') apply = () => { s.entities[who].parent = to; };
+                break;
+            case 'gained':
+                consistent = !!who && !!what && holderOf(s, what) === who;
+                if (who && what) apply = () => { s.entities[what].parent = who; };
+                break;
+            case 'lost':
+                consistent = !!who && !!what && holderOf(s, what) !== who;
+                if (who && what) apply = () => { s.entities[what].parent = placeOf(s, who); };
+                break;
+            case 'opened': case 'unlocked': {
+                const e = what ? s.entities[what] : null;
+                const l = e ? (e.kind === 'door' ? e : e.container) : null;
+                consistent = !!l && (c.kind === 'opened' ? l.open : !l.locked);
+                if (l) apply = () => { if (c.kind === 'opened') l.open = true; l.locked = false; l.undecided = false; };
+                break;
+            }
+            default:
+                consistent = false;
+        }
+        if (consistent) continue;
+        if ((policy === 'accept' || (what && decided.has(what))) && apply) {
+            apply();
+            accepted.push(`Change accepted: ${desc}`);
+        } else {
+            flagged.push(desc);
+        }
+    }
+
+    // Lasting truths the narration established. Everyone present learns a public one.
+    if (open) {
+        for (const f of list(data.facts).slice(0, 3)) {
+            const text = String(f?.text || '').trim().replace(/\.$/, '');
+            if (!text || text.length > 200) continue;
+            const words = new Set(tokens(text));
+            const duplicate = Object.values(s.facts).some(x => {
+                const other = new Set(tokens(x.text));
+                const shared = [...words].filter(w => other.has(w)).length;
+                return shared / Math.max(1, new Set([...words, ...other]).size) >= 0.6;
+            });
+            if (duplicate) continue;
+            let id = `fact_${tokens(text).slice(0, 4).join('_') || 'x'}`;
+            for (let n = 2; s.facts[id]; n++) id = `${id.replace(/_\d+$/, '')}_${n}`;
+            const secret = f.secret === true;
+            s.facts[id] = { id, text, truth: true, secret, reveals: null, origin: 'narrator' };
+            const knowers = new Set(list(f.known_by).map(k => resolveRef(s, k, { kinds: ['person'] })).filter(Boolean));
+            if (!secret) for (const p of peopleAt(s, sceneHere)) knowers.add(p);
+            for (const who of knowers) addBelief(s, who, { src: 'saw', fact: id, val: true, text });
+            accepted.push(`Fact: ${text}`);
+        }
+    }
+
+    // An opened box the narrator was asked about: whatever the reply put in it (maybe nothing) is now all there is.
+    for (const id of decided) {
+        const c = s.entities[id].container;
+        if (c && c.open && c.contentsDecided === false) c.contentsDecided = true;
+    }
+
+    return { ops: diffState(state, s), accepted, flagged, state: s };
+}
+
+const NOTHING = /^(nothing|none|empty|n\/a|-)$/i;
+
+/** Settle what notable things are: purpose, whether locked, what is inside. Never overrides what the author wrote. */
+function applyNotable(s, notes, decided, accepted) {
+    for (const n of notes.slice(0, 4)) {
+        if (!n || !n.what) continue;
+        const id = resolveRef(s, n.what, { kinds: ['item', 'door', 'person'], near: s.player, includeHidden: true, minScore: 0.6 });
+        const e = id ? s.entities[id] : null;
+        if (!e || id === s.player || !e.origin) continue; // authored things keep what the author gave them
+        const purpose = String(n.purpose ?? '').trim().replace(/\.$/, '');
+        if (purpose && !e.purpose) {
+            e.purpose = purpose.slice(0, 200);
+            accepted.push(`${e.name}: ${e.purpose}`);
+        }
+        if (e.kind === 'item' && n.opens) {
+            // A key the narrator gave a purpose: it now really opens that lock (never an author's lock).
+            const lockId = resolveRef(s, n.opens, { kinds: ['door', 'item'], includeHidden: true, minScore: 0.6 });
+            const target = lockId ? s.entities[lockId] : null;
+            const tl = target ? (target.kind === 'door' ? target : target.container) : null;
+            if (tl && target.origin && !tl.key) {
+                tl.key = e.id;
+                accepted.push(`${e.name} opens ${nameOf(s, lockId)}`);
+            }
+        }
+        const lockGiven = typeof n.locked === 'boolean';
+        const contents = Array.isArray(n.contents) ? n.contents : null;
+        if (e.kind === 'item' && !e.container && (lockGiven || contents)) makeUndecidedContainer(e);
+        const l = e.kind === 'door' ? e : e.container;
+        if (!l) continue;
+        if (lockGiven && l.undecided) {
+            l.locked = n.locked;
+            l.undecided = false;
+            if (n.locked) l.open = false;
+            accepted.push(`${e.name} is ${n.locked ? 'locked' : 'not locked'}`);
+        }
+        if (e.container && contents && e.container.contentsDecided === false) {
+            const names = contents.map(x => cleanName(typeof x === 'string' ? x : x?.name || '')).filter(x => x && !NOTHING.test(x)).slice(0, 5);
+            for (const name of names) {
+                if (Object.values(s.entities).some(x => x.parent === e.id && normalizeName(x.name) === normalizeName(name))) continue;
+                makeItem(s, { name, parent: e.id, origin: 'narrator' });
+            }
+            e.container.contentsDecided = true;
+            accepted.push(`${e.name} holds ${names.length ? names.map(article).join(', ') : 'nothing'}`);
+        }
+    }
+}

@@ -1,0 +1,11 @@
+{
+    "name": "st-arbiter",
+    "version": "0.3.0",
+    "description": "Arbiter: a rules engine that decides outcomes for SillyTavern roleplay, so the LLM only narrates.",
+    "type": "module",
+    "private": true,
+    "scripts": {
+        "test": "node --test"
+    },
+    "license": "MIT"
+}

@@ -1,0 +1,13 @@
+{
+    "display_name": "Arbiter (rules engine)",
+    "loading_order": 90,
+    "requires": [],
+    "optional": [],
+    "generate_interceptor": "arbiterInterceptor",
+    "js": "index.js",
+    "css": "style.css",
+    "author": "Arbiter prototype",
+    "version": "0.3.0",
+    "homePage": "https://github.com/SneedVibez/sillytavern-arbiter",
+    "auto_update": false
+}
