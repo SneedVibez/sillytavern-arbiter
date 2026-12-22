@@ -120,3 +120,14 @@
 .arbiter-state .arbiter-fact-deleted .arbiter-fact-text {
     text-decoration: line-through;
 }
+
+.arbiter-state .arbiter-log pre {
+    max-height: 45vh;
+    overflow-y: auto;
+    margin: 4px 0;
+}
+
+.arbiter-state .arbiter-log summary {
+    cursor: pointer;
+    font-weight: bold;
+}

@@ -137,6 +137,16 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
 
     const open = s.growth !== 'closed';
     const list = v => (Array.isArray(v) ? v : []);
+    // Everything the helper reported that was left out, with the reason. Nothing is dropped silently.
+    const skipped = [];
+    const skip = (what, why) => skipped.push(`${what}: ${why}`);
+    const q = v => `"${String(v ?? '').trim().slice(0, 80)}"`;
+    const over = (label, arr, max) => { for (const x of list(arr).slice(max)) skip(`${label} ${q(x?.name ?? x?.text ?? x?.detail ?? x?.what)}`, `only ${max} ${label}s are taken from one reply`); };
+    if (!open) {
+        for (const [key, label] of [['new_places', 'place'], ['facts', 'fact']]) {
+            for (const x of list(data[key])) skip(`${label} ${q(x?.name ?? x?.text)}`, 'this is a closed world, which does not grow');
+        }
+    }
     const decided = new Set(list(delegated).filter(id => s.entities[id]));
     const fair = policy === 'fair';
     const grownThing = id => !!id && !!s.entities[id]?.origin; // made during play, not by a scenario author
@@ -205,8 +215,11 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
     }
     // Places the narration says exist: added to the map, reachable from where they were mentioned.
     if (open) {
+        over('place', data.new_places, 3);
         for (const pl of list(data.new_places).slice(0, 3)) {
-            if (!pl?.name || resolveRef(s, pl.name, { kinds: ['place'], minScore: 0.75 })) continue;
+            if (!pl?.name) { skip('place', 'no name given'); continue; }
+            const same = resolveRef(s, pl.name, { kinds: ['place'], minScore: 0.75 });
+            if (same) { skip(`place ${q(pl.name)}`, `already known as ${q(nameOf(s, same))}`); continue; }
             const from = placeRef(pl.connected_to);
             const id = makePlace(s, { name: pl.name, from, desc: String(pl.description || '').slice(0, 200) });
             accepted.push(`New place: ${s.entities[id].name} (reached from ${nameOf(s, from)})`);
@@ -220,14 +233,17 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
 
     const sceneHere = placeOf(s, s.player);
 
+    over('detail', data.details, 5);
     for (const d of list(data.details).slice(0, 5)) {
         const id = resolveRef(s, d?.about, { near: s.player });
-        if (!id || !d.detail) continue;
+        if (!d?.detail) { skip(`detail about ${q(d?.about)}`, 'no detail text'); continue; }
+        if (!id) { skip(`detail ${q(d.detail)}`, `nothing in the world matches ${q(d.about)}`); continue; }
         if (addNote(s.entities[id], d.detail)) accepted.push(`${s.entities[id].name}: ${d.detail}`);
+        else skip(`detail ${q(d.detail)}`, `${s.entities[id].name} already has this note`);
     }
 
     for (const p of Array.isArray(data.new_people) ? data.new_people : []) {
-        if (!p?.name) continue;
+        if (!p?.name) { skip('character', 'no name given'); continue; }
         const named = sameAs(s, p);
         if (named) {
             // "the pedlar" turns out to be Tobin: one person, now with a name.
@@ -253,6 +269,7 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
                 }
             }
             if (p.description) addNote(e, p.description);
+            skip(`character ${q(p.name)}`, `already known as ${q(e.name)}`);
             continue;
         }
         const id = makePerson(s, { name: p.name, parent: placeRef(p.where), desc: p.description || '' });
@@ -260,9 +277,9 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
     }
 
     for (const it of Array.isArray(data.new_items) ? data.new_items : []) {
-        if (!it?.name) continue;
+        if (!it?.name) { skip('item', 'no name given'); continue; }
         const existing = resolveRef(s, it.name, { kinds: ['item'], near: s.player, includeHidden: true, minScore: 0.75 });
-        if (existing) continue;
+        if (existing) { skip(`item ${q(it.name)}`, `already known as ${q(nameOf(s, existing))} (${nameOf(s, placeOf(s, existing)) || 'nowhere'})`); continue; }
         const holder = it.held_by ? resolveRef(s, it.held_by, { kinds: ['person'] }) : null;
         // The player gaining something from nowhere: fine where the world is open, not in a place an author wrote.
         if (holder === s.player && policy !== 'accept' && !(fair && isOpenGround(s, placeOf(s, s.player)))) {
@@ -278,7 +295,7 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
         accepted.push(`New item: ${cleanName(it.name)}${holder ? ` (held by ${nameOf(s, holder)})` : inside ? ` (in ${nameOf(s, inside)})` : ''}`);
     }
 
-    applyNotable(s, list(data.notable), decided, accepted);
+    applyNotable(s, list(data.notable), decided, accepted, skip, q);
 
     for (const c of Array.isArray(data.changes) ? data.changes : []) {
         if (!c) continue;
@@ -338,17 +355,22 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
 
     // Lasting truths the narration established. Everyone present learns a public one.
     if (open) {
+        over('fact', data.facts, 3);
         for (const f of list(data.facts).slice(0, 3)) {
             const text = String(f?.text || '').trim().replace(/\.$/, '');
-            if (!text || text.length > 200) continue;
+            if (!text) { skip('fact', 'no text'); continue; }
+            if (text.length > 200) { skip(`fact ${q(text)}`, `too long (${text.length} characters; the limit is 200)`); continue; }
             const words = new Set(tokens(text));
-            // Also against facts the user deleted by hand: those are not to come back.
-            const duplicate = [...Object.values(s.facts), ...Object.values(s.retired || {})].some(x => {
+            const alike = x => {
                 const other = new Set(tokens(x.text));
                 const shared = [...words].filter(w => other.has(w)).length;
                 return shared / Math.max(1, new Set([...words, ...other]).size) >= 0.6;
-            });
-            if (duplicate) continue;
+            };
+            const held = Object.values(s.facts).find(alike);
+            // Also against facts the user deleted by hand: those are not to come back.
+            const gone = held ? null : Object.values(s.retired || {}).find(alike);
+            if (held) { skip(`fact ${q(text)}`, `too similar to the fact ${q(held.text)}`); continue; }
+            if (gone) { skip(`fact ${q(text)}`, `too similar to ${q(gone.text)}, which you deleted`); continue; }
             let id = `fact_${tokens(text).slice(0, 4).join('_') || 'x'}`;
             for (let n = 2; s.facts[id]; n++) id = `${id.replace(/_\d+$/, '')}_${n}`;
             const secret = f.secret === true;
@@ -370,18 +392,33 @@ export function applyIngest(state, extracted, { policy = 'flag', openMove = fals
     const partner = meetPartner(s, reply);
     if (partner) accepted.push(`${s.entities[partner].name} is here`);
 
-    return { ops: diffState(state, s), accepted, flagged, state: s, unreadable: !json && !!String(extracted ?? '').trim() };
+    // How much the helper reported, by kind, so the log can say "it found nothing" apart from "it was all left out".
+    const reported = {};
+    for (const k of ['new_places', 'new_people', 'new_items', 'details', 'facts', 'notable', 'changes']) {
+        if (list(data[k]).length) reported[k.replace('new_', '')] = list(data[k]).length;
+    }
+    if (scene?.place) reported.scene = String(scene.place).slice(0, 60);
+    return { ops: diffState(state, s), accepted, flagged, skipped, reported, state: s, unreadable: !json && !!String(extracted ?? '').trim() };
 }
 
 const NOTHING = /^(nothing|none|empty|n\/a|-)$/i;
 
 /** Settle what notable things are: purpose, whether locked, what is inside. Never overrides what the author wrote. */
-function applyNotable(s, notes, decided, accepted) {
+function applyNotable(s, notes, decided, accepted, skip = () => {}, q = String) {
+    for (const n of notes.slice(4)) skip(`notable ${q(n?.what)}`, 'only 4 notable things are taken from one reply');
     for (const n of notes.slice(0, 4)) {
         if (!n || !n.what) continue;
         const id = resolveRef(s, n.what, { kinds: ['item', 'door', 'person'], near: s.player, includeHidden: true, minScore: 0.6 });
         const e = id ? s.entities[id] : null;
-        if (!e || id === s.player || !e.origin) continue; // authored things keep what the author gave them
+        if (!e) { skip(`notable ${q(n.what)}`, 'nothing in the world matches it'); continue; }
+        if (id === s.player) { skip(`notable ${q(n.what)}`, 'that is your own character'); continue; }
+        if (!e.origin) { skip(`notable ${q(n.what)}`, 'it comes from the written scenario, which keeps what its author gave it'); continue; }
+        const said = String(n.purpose ?? '').trim().replace(/\.$/, '');
+        if (said && e.purpose && said.slice(0, 200) !== e.purpose) skip(`purpose ${q(said)} for ${e.name}`, `its purpose was already settled: ${q(e.purpose)}`);
+        const lk = e.kind === 'door' ? e : e.container;
+        if (typeof n.locked === 'boolean' && lk && !lk.undecided && lk.locked !== n.locked) {
+            skip(`${e.name} ${n.locked ? 'locked' : 'not locked'}`, `already settled as ${lk.locked ? 'locked' : 'not locked'}`);
+        }
         const purpose = String(n.purpose ?? '').trim().replace(/\.$/, '');
         if (purpose && !e.purpose) {
             e.purpose = purpose.slice(0, 200);

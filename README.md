@@ -156,6 +156,11 @@ reply adds one narrator call and one more check.
   who saw it for themselves are corrected; what someone was told stays as told). **✕** deletes it: everyone
   forgets it, and it is not learned again. Deleted facts are listed underneath with **restore**. These
   corrections are kept with the chat, so swiping or deleting messages does not undo them.
+- **Activity**: a step-by-step log of each turn (the last 400 lines, kept until the page reloads). It shows
+  how your message was read, each result with its dice, what each NPC weighed, every helper call with its
+  duration and size, each check question with the answer, and what the reader reported from the reply:
+  what was learned, what was not accepted, and what was **left out, with the reason** (for example
+  `fact "…": too similar to the fact "…"`). **Copy** puts the log on the clipboard.
 - **Injected report** shows exactly what the narrator was told. **Turn data** shows the parsed actions and the full record.
 
 Slash commands:

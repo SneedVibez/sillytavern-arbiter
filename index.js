@@ -71,9 +71,19 @@ function escapeHtml(text) {
     return String(text ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;' })[ch]);
 }
 
+const LOG_LINES = 400;
+
+/** A line for the Activity log only: the step-by-step detail. Never a pop-up. */
+function log(text) {
+    const time = new Date().toLocaleTimeString();
+    for (const line of String(text).split('\n')) runtime.log.push(`${time} ${line}`);
+    if (runtime.log.length > LOG_LINES) runtime.log = runtime.log.slice(-LOG_LINES);
+}
+
+const short = (text, n = 160) => { const t = String(text ?? '').replace(/\s+/g, ' ').trim(); return t.length > n ? `${t.slice(0, n)}…` : t; };
+
 function note(text, level = 'silent') {
-    runtime.log.push(`${new Date().toLocaleTimeString()} ${text}`);
-    runtime.log = runtime.log.slice(-15);
+    log(text);
     console.log('[Arbiter]', text);
     if (level === 'error' || (level !== 'silent' && settings().toasts)) {
         globalThis.toastr?.[level]?.(text, 'Arbiter', { timeOut: level === 'error' ? 8000 : 4000 });
@@ -152,27 +162,39 @@ function flaggedBefore(ui) {
 // ---------------------------------------------------------------------------------------------
 // Helper LLM calls (parser, checker, detail extractor)
 
-async function callHelper(system, user, maxTokens) {
+async function callHelper(system, user, maxTokens, label = 'helper') {
     const c = ctx();
     const s = settings();
     const messages = [{ role: 'system', content: system }, { role: 'user', content: user }];
-    if (s.helperProfile) {
-        const res = await c.ConnectionManagerRequestService.sendRequest(s.helperProfile, messages, maxTokens, {
-            stream: false, extractData: true, includePreset: true, includeInstruct: true,
-        });
-        return typeof res === 'string' ? res : (res?.content ?? '');
+    const start = Date.now();
+    const size = system.length + user.length;
+    try {
+        let out;
+        if (s.helperProfile) {
+            const res = await c.ConnectionManagerRequestService.sendRequest(s.helperProfile, messages, maxTokens, {
+                stream: false, extractData: true, includePreset: true, includeInstruct: true,
+            });
+            out = typeof res === 'string' ? res : (res?.content ?? '');
+        } else {
+            out = await c.generateRaw({ prompt: messages, responseLength: maxTokens, trimNames: false });
+        }
+        log(`  ${label} call: ${((Date.now() - start) / 1000).toFixed(1)}s, prompt about ${Math.round(size / 4)} tokens, answer ${String(out ?? '').length} characters`);
+        return out;
+    } catch (err) {
+        log(`  ${label} call FAILED after ${((Date.now() - start) / 1000).toFixed(1)}s: ${err.message}`);
+        throw err;
     }
-    return await c.generateRaw({ prompt: messages, responseLength: maxTokens, trimNames: false });
 }
 
 /** Ask the helper to read a reply; one retry if its answer isn't JSON. Returns the applyIngest result. */
 async function readReply(state, prompt, opts) {
     const tokens = settings().ingestTokens;
-    let raw = await callHelper(prompt.system, prompt.user, tokens);
+    let raw = await callHelper(prompt.system, prompt.user, tokens, 'Reader');
     let res = A.applyIngest(state, raw, opts);
     if (res.unreadable || !String(raw ?? '').trim()) {
         console.warn('[Arbiter] helper answer was not JSON; retrying once', raw);
-        raw = await callHelper(prompt.system, `${prompt.user}\n(Reply with the JSON object only, no other text.)`, tokens);
+        log(`  Reader's answer was not JSON (${String(raw ?? '').trim() ? `it began: "${short(raw, 200)}"` : 'it was empty'}); asking once more`);
+        raw = await callHelper(prompt.system, `${prompt.user}\n(Reply with the JSON object only, no other text.)`, tokens, 'Reader (retry)');
         res = A.applyIngest(state, raw, opts);
         if (res.unreadable || !String(raw ?? '').trim()) {
             console.warn('[Arbiter] helper answer still not JSON', raw);
@@ -188,25 +210,45 @@ async function parseMessage(state, text, lastNarration) {
     if (s.quickParse) {
         // Plain messages ("I go to the inn", "I search the room") are read locally: no helper call, no wait.
         const quick = A.quickParse(state, text);
-        if (quick) return { ...quick, raw: '(read locally)' };
+        if (quick) {
+            log('  Parser: read locally, no helper call');
+            return { ...quick, raw: '(read locally)' };
+        }
     }
     const prompt = A.buildParsePrompt(state, { userText: text, lastNarration });
     let raw = '';
     try {
-        raw = await callHelper(prompt.system, prompt.user, s.parseTokens);
+        raw = await callHelper(prompt.system, prompt.user, s.parseTokens, 'Parser');
     } catch (err) {
         note(`Parser call failed (${err.message}); treating the message as free narration.`, 'warning');
     }
     let parsed = A.normalizeParsed(state, raw, { userText: text });
     if (parsed.parseFailed && raw) {
+        log(`  Parser's answer was not usable (it began: "${short(raw, 200)}"); asking once more`);
         try {
-            raw = await callHelper(prompt.system, `${prompt.user}\n(Reply with the JSON object only.)`, s.parseTokens);
+            raw = await callHelper(prompt.system, `${prompt.user}\n(Reply with the JSON object only.)`, s.parseTokens, 'Parser (retry)');
             parsed = A.normalizeParsed(state, raw, { userText: text });
         } catch { /* keep the fallback */ }
     }
     if (parsed.parseFailed) note('Could not read the message as actions; no rules were applied this turn.', 'warning');
     parsed.raw = String(raw ?? '').slice(0, 4000);
     return parsed;
+}
+
+/** Every result of a turn in the Activity log: status, outcome, dice, and what each NPC weighed. */
+function logRecord(state, record) {
+    if (record.ooc) return log('  Out-of-character message: nothing happened in the world.');
+    const icons = { success: '✔', failure: '✘', impossible: '⊘', partial: '◐', undecided: '?' };
+    for (const a of record.arrivals || []) log(`  ⇢ ${A.fixCaps(a.text)}`);
+    for (const r of record.results || []) {
+        log(`  ${r.free ? '•' : icons[r.status] || '•'} ${r.label}${r.free ? ' (free action, no rule applies)' : ` → ${r.status}`}`);
+        if (!r.free && r.outcome?.length) log(`      ${A.fixCaps(r.outcome.join(' '))}`);
+        for (const roll of r.rolls || []) log(`      🎲 ${A.nameOf(state, roll.who) || ''} ${rollText(roll)}`);
+        if (r.decides?.length) log(`      left to the narrator to settle: ${r.decides.map(id => A.nameOf(state, id) || id).join(', ')}`);
+    }
+    for (const re of record.reactions || []) log(`  ↳ ${A.fixCaps(re.text)}\n      weighed: ${(re.considered || []).join(', ')}`);
+    for (const st of record.storylets || []) log(`  ✦ story beat: ${st.directive}`);
+    if (!(record.results || []).length && !(record.reactions || []).length) log('  Nothing to resolve.');
 }
 
 function turnSummary(record) {
@@ -226,15 +268,24 @@ async function ensureResolved(ui, { force = false, salt = null } = {}) {
     if (!force && existing?.record && existing.h === h) return existing;
 
     const before = rebuild(ui - 1);
+    log(`── Your message: "${short(m.mes, 120)}"`);
     let parsed = force && existing?.h === h ? existing.parsed : null;
-    if (!parsed) parsed = await parseMessage(before, m.mes, narrationBefore(ui));
+    if (parsed) log('  Parser: kept the actions read earlier (re-roll)');
+    else parsed = await parseMessage(before, m.mes, narrationBefore(ui));
+    for (const a of parsed.actions || []) {
+        const bits = Object.entries(a).filter(([k, v]) => k !== 'actor' && v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && !v.length))
+            .map(([k, v]) => `${k}=${typeof v === 'string' ? short(v, 60) : JSON.stringify(v)}`);
+        log(`  Read as: ${bits.join(', ')}`);
+    }
     const saltValue = salt ?? existing?.salt ?? 0;
     const seed = `${c.getCurrentChatId()}|${m.send_date}|${h}|${saltValue}`;
     const { record } = A.resolveTurn(before, parsed, { seed, narration: narrationBefore(ui) });
     const data = { v: 1, h, salt: saltValue, seed, parsed, record };
     m.extra = m.extra || {};
     m.extra.arbiter = data;
-    note(turnSummary(record), 'info');
+    logRecord(before, record);
+    console.log('[Arbiter]', turnSummary(record));
+    if (settings().toasts) globalThis.toastr?.info?.(turnSummary(record), 'Arbiter', { timeOut: 4000 });
     return data;
 }
 
@@ -296,7 +347,10 @@ async function prepareTurn(coreChat, type) {
     const state = rebuild(ui);
     const key = turnKey(ui);
     const violations = runtime.pendingFix?.key === key ? runtime.pendingFix.violations : [];
-    inject(A.buildReport(state, data.record, { violations, corrections: flaggedBefore(ui) }));
+    const corrections = flaggedBefore(ui);
+    const report = A.buildReport(state, data.record, { violations, corrections });
+    inject(report);
+    log(`  Report sent to the narrator: about ${Math.round(report.length / 4)} tokens${corrections.length ? `, with ${corrections.length} continuity correction(s)` : ''}${violations?.length ? `, naming ${violations.length} broken rule(s)` : ''}`);
     if (s.hideUnwitnessed) hideUnwitnessed(coreChat, state);
 }
 
@@ -350,14 +404,23 @@ async function afterReply(mesId, { allowRetry = true } = {}) {
         // is just more story: read it for new details, check nothing.
         const firstReply = !c.chat.slice(ui + 1, mesId).some(x => !x.is_user && !x.is_system);
 
+        log(`── Reply from ${m.name || 'the narrator'}: "${short(m.mes, 120)}"${firstReply ? '' : ' (a further reply to the same message: read for details only)'}`);
+        if (!s.checkReplies) log('  Check: off in the settings');
+        else if (ai.check) log('  Check: already done for this reply');
         if (s.checkReplies && !ai.check && firstReply) {
             const checks = A.buildChecks(state, turn.record, { agency: s.agencyMode });
             // Nothing at stake this turn (plain talk): no call. Warn-only questions ride along when there is one.
+            if (!checks.some(x => x.hard)) log(`  Check: skipped, no rule was at stake this turn${checks.length ? ` (${checks.length} warning-only question(s) not asked)` : ''}`);
             if (checks.some(x => x.hard)) {
                 const p = A.buildCheckPrompt(state, turn.record, { reply: m.mes, playerText: c.chat[ui].mes, checks });
-                const raw = await callHelper(p.system, p.user, s.checkTokens);
+                const raw = await callHelper(p.system, p.user, s.checkTokens, 'Checker');
                 const answers = A.parseCheckAnswers(raw, checks.length);
                 const result = A.evaluateChecks(checks, answers);
+                checks.forEach((q, i) => {
+                    const a = answers[i];
+                    const verdict = !a ? 'NO ANSWER' : a === q.expect ? 'ok' : q.hard ? 'BROKEN RULE' : 'warning';
+                    log(`  Check ${i + 1} [${q.hard ? 'rule' : 'warn'}] ${q.q} → ${a || '?'} (should be ${q.expect}): ${verdict}`);
+                });
                 const key = turnKey(ui);
                 ai.check = {
                     total: checks.length,
@@ -397,11 +460,18 @@ async function afterReply(mesId, { allowRetry = true } = {}) {
             const p = A.buildIngestPrompt(state, { reply: m.mes, outcomeLines, decide });
             const openMove = firstReply && turn.record.results.some(r => r.open === 'leave' || r.open === 'door');
             const res = await readReply(state, p, { policy: s.ingestPolicy, openMove, delegated: decide, reply: m.mes });
-            ai.ingest = { ops: res.ops, accepted: res.accepted, flagged: res.flagged };
+            ai.ingest = { ops: res.ops, accepted: res.accepted, flagged: res.flagged, skipped: res.skipped };
             saveAi(m, ai);
-            if (res.accepted.length) note(`Learned: ${res.accepted.join('; ')}`);
-            if (res.flagged.length) note(`Not accepted into the world: ${res.flagged.join('; ')}`, 'info');
-        }
+            const found = Object.entries(res.reported || {}).map(([k, v]) => `${k}: ${v}`).join(', ');
+            log(`  Reader reported: ${res.unreadable ? 'nothing usable (answer was not JSON)' : found || 'nothing new'}`);
+            for (const x of res.accepted) log(`    ＋ learned: ${A.fixCaps(x)}`);
+            for (const x of res.flagged) log(`    ⚑ not accepted (contradicts the world; the narrator is corrected next turn): ${x}`);
+            for (const x of res.skipped) log(`    – left out: ${x}`);
+            log(`  World changes stored: ${res.ops.length}`);
+            console.log('[Arbiter] reply read', { accepted: res.accepted, flagged: res.flagged, skipped: res.skipped });
+            if (res.flagged.length && s.toasts) globalThis.toastr?.info?.(`Not accepted into the world: ${res.flagged.join('; ')}`, 'Arbiter', { timeOut: 4000 });
+        } else if (!s.ingest) log('  Reading: off in the settings');
+        else log('  Reading: already done for this reply');
         if (ctx().getCurrentChatId() === chatId) await c.saveChat();
     } catch (err) {
         console.error('[Arbiter] post-reply step failed', err);
@@ -674,14 +744,19 @@ function renderPanel() {
             if (ai.ingest) {
                 if (ai.ingest.accepted.length) html.push(`<div class="arbiter-sub">＋ ${escapeHtml(A.fixCaps(ai.ingest.accepted.join('; ')))}</div>`);
                 if (ai.ingest.flagged.length) html.push(`<div class="arbiter-sub arbiter-warn">⚑ not accepted: ${escapeHtml(ai.ingest.flagged.join('; '))}</div>`);
+                for (const x of ai.ingest.skipped || []) html.push(`<div class="arbiter-sub arbiter-dice">– left out: ${escapeHtml(x)}</div>`);
             }
         }
     }
     html.push(factsHtml(state));
     if (runtime.log.length) {
-        html.push(`<details class="arbiter-log"><summary>Activity</summary><pre>${escapeHtml(runtime.log.slice().reverse().join('\n'))}</pre></details>`);
+        html.push(`<details class="arbiter-log" id="arbiter_log"${runtime.logOpen ? ' open' : ''}><summary>Activity (${runtime.log.length} lines)</summary>
+          <div class="arbiter-buttons"><div class="menu_button" data-arbiter-log="copy">Copy</div><div class="menu_button" data-arbiter-log="clear">Clear</div></div>
+          <pre>${escapeHtml(runtime.log.join('\n'))}</pre></details>`);
     }
     el.innerHTML = html.join('');
+    const pre = el.querySelector('#arbiter_log pre');
+    if (pre) pre.scrollTop = pre.scrollHeight; // newest at the bottom
 }
 
 /** The fact list: what the engine holds true, who knows it, and buttons to correct it by hand. */
@@ -824,7 +899,24 @@ function bindSettings() {
     // "toggle" does not bubble, so also catch it on the way down.
     document.getElementById('arbiter_state')?.addEventListener('toggle', ev => {
         if (ev.target?.id === 'arbiter_facts') runtime.factsOpen = ev.target.open;
+        if (ev.target?.id === 'arbiter_log') {
+            runtime.logOpen = ev.target.open;
+            const pre = ev.target.querySelector('pre');
+            if (pre) pre.scrollTop = pre.scrollHeight;
+        }
     }, true);
+    $('#arbiter_state').on('click', '[data-arbiter-log]', async function () {
+        if (this.dataset.arbiterLog === 'clear') {
+            runtime.log = [];
+            return renderPanel();
+        }
+        try {
+            await navigator.clipboard.writeText(runtime.log.join('\n'));
+            toastr.success('Activity log copied.', 'Arbiter');
+        } catch {
+            await showText('Activity log', runtime.log.join('\n'));
+        }
+    });
     $('#arbiter_load_demo').on('click', () => loadScenario(keepGate, { reset: true }));
     $('#arbiter_open_world').on('click', () => startOpenWorld());
     $('#arbiter_edit').on('click', () => editScenario());

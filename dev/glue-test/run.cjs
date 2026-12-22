@@ -245,6 +245,22 @@ server.listen(8765, '127.0.0.1', async () => {
         const second = await ev(() => ({ acc: fake.chat[5].extra.arbiter_ai.ingest.accepted, notes: Arbiter.world().entities.guard.notes }));
         check('a second reply builds on the first (no duplicate detail)', second.acc.length === 1 && second.notes.filter(n => /bell rope/.test(n)).length === 1, JSON.stringify(second));
 
+        // The Activity log says what happened at every step, including what was left out and why.
+        await ev(() => {
+            fake.chat.push({ name: 'The Keep Gate', is_user: false, mes: 'The wind drops.', send_date: 't10', extra: {}, swipes: ['x'], swipe_id: 0 });
+            fake.helperReplies.push(JSON.stringify({ details: [{ about: 'the dragon', detail: 'is green' }, { about: 'guard', detail: 'flinches at the owl' }] }));
+            return fake.eventSource.emit('message_received', 6, 'continue');
+        });
+        await waitFor(() => !!fake.chat[6].extra.arbiter_ai?.ingest, 'third reply read');
+        const logText = await ev(() => Arbiter.runtime.log.join('\n'));
+        if (process.env.SHOW_LOG) console.log(logText);
+        const wants = [/── Your message: "Cold night/, /Parser call: \d/, /Read as: type=say/, /Report sent to the narrator/, /Check: skipped, no rule was at stake/,
+            /Reader call: \d/, /Reader reported: details: 2/, /＋ learned: The Gate Guard: has a gruff voice/, /– left out: detail "is green": nothing in the world matches "the dragon"/,
+            /– left out: detail "flinches at the owl": the Gate Guard already has this note/, /Parser: read locally/];
+        const missing = wants.filter(re => !re.test(logText)).map(String);
+        check('activity log is step by step, with reasons for what was left out', missing.length === 0, missing.join(' ') || undefined);
+        check('the panel shows the log and the left-out lines', await ev(() => /Activity \(\d+ lines\)/.test(document.querySelector('#arbiter_log summary').textContent) && /left out: detail "is green"/.test(document.querySelector('#arbiter_state').textContent)));
+
         // Starting over erases what was recorded on the messages.
         await ev(() => { fake.chatMetadata.arbiter.factEdits = { dukes_son: { deleted: true } }; });
         await ev(() => $('#arbiter_load_demo').trigger('click'));

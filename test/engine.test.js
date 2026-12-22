@@ -873,3 +873,35 @@ test('facts can be corrected by hand: a deleted fact is forgotten and does not c
     // Unknown ids and odd keys are ignored.
     assert.doesNotThrow(() => applyFactEdits(clone(s), { nope: { deleted: true }, constructor: { deleted: true }, __proto__: { truth: false } }));
 });
+
+test('everything the reader reported but the world did not take is listed with its reason', () => {
+    let s = meiStore();
+    s = applyIngest(s, { facts: [{ text: 'The store closes at nine' }, { text: 'Mei collects limited edition figures' }] }).state;
+    const gone = Object.values(s.facts).find(f => /collects/.test(f.text)).id;
+    s = applyFactEdits(s, { [gone]: { deleted: true } });
+    const r = applyIngest(s, {
+        facts: [{ text: 'The store closes at nine sharp' }, { text: 'Mei collects limited edition figures' }, { text: 'x'.repeat(201) }, { text: 'A fourth fact about trains' }],
+        details: [{ about: 'the dragon', detail: 'is green' }],
+        new_items: [{ name: 'Unit-01 figure', where: 'here' }],
+        new_people: [{ name: 'Mei', where: 'here' }],
+        new_places: [{ name: 'the cafe next door', connected_to: 'here' }],
+        notable: [{ what: 'the vending machine', purpose: 'sells drinks' }, { what: 'display case', locked: false }],
+    }, { policy: 'fair' });
+    const has = re => assert.ok(r.skipped.some(x => re.test(x)), `${re} not in:\n${r.skipped.join('\n')}`);
+    has(/fact "The store closes at nine sharp": too similar to the fact "The store closes at nine"/);
+    has(/fact "Mei collects.*which you deleted/);
+    has(/too long \(201 characters/);
+    has(/fact "A fourth fact about trains": only 3 facts/);
+    has(/detail "is green": nothing in the world matches "the dragon"/);
+    has(/item "Unit-01 figure": already known/);
+    has(/character "Mei": already known/);
+    has(/place "the cafe next door": already known/);
+    has(/notable "the vending machine": nothing in the world matches/);
+    has(/display case not locked: already settled as locked/);
+    assert.deepEqual(r.accepted, []);
+    assert.equal(r.reported.facts, 4);
+    // A clean reply leaves nothing out.
+    assert.deepEqual(applyIngest(s, { facts: [{ text: 'The owner is called Mr Sato' }] }).skipped, []);
+    // A closed world says why it took no facts.
+    assert.match(applyIngest({ ...fresh(), growth: 'closed' }, { facts: [{ text: 'The moat is dry' }] }).skipped[0], /closed world/);
+});
